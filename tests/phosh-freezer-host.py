@@ -75,7 +75,7 @@ def prepare(kernel, work, prepared):
         + section("static int shiba_host_start(", "static DEVICE_ATTR_WO(link);"))
     (work / "freezer.h").write_text(
         section("static DEVICE_ATTR_ADMIN_RO(chip_id);", "ATTRIBUTE_GROUPS(shiba_host);"))
-    return bool(endurance)
+    return bool(endurance), "config SHIBA_PHOSH_WIFI_UNPLUGGED_TEST\n" in kconfig
 
 
 def main():
@@ -89,7 +89,7 @@ def main():
              "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        has_endurance = prepare(args.kernel, work, args.prepared)
+        has_endurance, has_unplugged = prepare(args.kernel, work, args.prepared)
         if not has_endurance:
             # The short Nix patch stack uses a literal three-round limit.
             flags.append("-DSHIBA_PHOSH_IDLE_CYCLES=3U")
@@ -106,6 +106,8 @@ def main():
                     wifi_cycles, wifi_cycles + callbacks]
         if has_endurance:
             variants.append(wifi_cycles + ["-DCONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=1"])
+        if has_unplugged:
+            variants.append(wifi_cycles + callbacks + ["-DCONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=1"])
         for variant in variants:
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)

@@ -104,10 +104,11 @@ PHOSH_BATCH = ("phosh-cycle", "phosh-power-cycle")
 STANDBY_SHORT = ("phosh-standby", "phosh-power-standby")
 CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
+CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
-STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED)
+STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED, CALLBACKS_UNPLUGGED)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -750,7 +751,7 @@ test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hex
     payload.extend(data())
     if detached:
         raw = invoke(endpoint + [script], payload)
-        if action == UNPLUGGED:
+        if action in (UNPLUGGED, CALLBACKS_UNPLUGGED):
             if raw != b"unplugged\n":
                 raise ValueError
             return {"armed": True, "power": False, "unplugged": True}
@@ -875,7 +876,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     callbacks = trial(b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=")
     endurance = trial(b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=")
     unplugged = trial(b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=")
-    if sum((callbacks, endurance, unplugged)) > 1 or (action == UNPLUGGED and not unplugged):
+    if endurance and (callbacks or unplugged):
         raise ValueError
     if endurance or unplugged:
         shifts = [line for line in config.splitlines() if line.startswith(b"CONFIG_LOG_BUF_SHIFT=")]
@@ -894,7 +895,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
         elif unplugged or callbacks:
-            cycle_modes = ((UNPLUGGED,) if unplugged else (CALLBACKS, CALLBACKS_POWER)) + RESULT
+            if unplugged:
+                cycle_modes = (CALLBACKS_UNPLUGGED if callbacks else UNPLUGGED,) + RESULT
+            else:
+                cycle_modes = (CALLBACKS, CALLBACKS_POWER) + RESULT
             rounds = (1,) if action == "awake-start" else (1, 4)
         elif individual:
             cycle_modes = INDIVIDUAL + STANDBY_SHORT + RESULT
@@ -978,6 +982,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     if (image.count(b"shiba-callbacks: pmu=") != int(callbacks) or
             (callbacks and b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n" not in image)):
         raise ValueError
+    # The unplugged callback kernel must omit the wired Power trigger.
+    power_markers = image.count(b"freeze-1-power\0") if callbacks else 0
+    if unplugged and power_markers:
+        raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1
         if (awake or b"CONFIG_SUSPEND=y" in config.splitlines() or
@@ -999,7 +1007,6 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
         # The earlier timer-only callback image has the same boot flags and config.
-        power_markers = image.count(b"freeze-1-power\0") if callbacks else 0
         if power_markers > 1 or (action == CALLBACKS_POWER and power_markers != 1):
             raise ValueError
         if action in RESULT:

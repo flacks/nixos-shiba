@@ -156,7 +156,7 @@ class Standby(unittest.TestCase):
             if self.callbacks:
                 b.phosh = "phosh-wifi-callbacks-power" if self.power and b.number == 1 else "phosh-wifi-callbacks"
             if self.unplugged:
-                b.phosh = "phosh-unplugged"
+                b.phosh = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
@@ -225,7 +225,7 @@ class Standby(unittest.TestCase):
         if self.callbacks:
             mode = "phosh-wifi-callbacks-power" if self.power else "phosh-wifi-callbacks"
         if self.unplugged:
-            mode = "phosh-unplugged"
+            mode = "phosh-wifi-callbacks-unplugged" if self.callbacks else "phosh-unplugged"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -310,6 +310,37 @@ class Standby(unittest.TestCase):
     def test_unplugged_toggling(self):
         self.detached_cc = 0x30
         self.check_unplugged_run()
+
+    def test_callbacks_unplugged(self):
+        self.callbacks = True
+        self.detached_cc = 0x30
+        self.check_unplugged_run()
+        self.assertEqual(self.readers, [])
+
+    def test_callbacks_unplugged_round_limit(self):
+        with self.assertRaises(ValueError):
+            self.worker["preflight"](self.station.station, 4, "phosh-wifi-callbacks-unplugged", detached=True)
+
+    def test_callbacks_unplugged_settle(self):
+        self.callbacks = True
+        self.usb()
+        self.fail_at("settle", 0)
+        self.assertTrue(self.station.active)
+
+    def test_callbacks_unplugged_freeze_failure(self):
+        self.callbacks = True
+        self.usb()
+        self.fail_at("phosh", 1)
+        self.assertNotIn("radio-start", self.station.history)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="freeze", round=1, completed=0, failed=True))
+
+    def test_callbacks_unplugged_replug(self):
+        self.callbacks = True
+        self.usb()
+        self.fail_at("replug", 3)
+        self.assertEqual(json.loads(self.progress.read_bytes()),
+                         dict(stage="after-round", round=3, completed=2, failed=True))
 
     def check_unplugged_run(self):
         self.usb()

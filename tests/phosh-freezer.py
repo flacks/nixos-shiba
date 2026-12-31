@@ -269,16 +269,18 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, power_timeout=False,
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
-           wifi_callbacks=False, wifi_callbacks_power=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
+           wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
+           wifi_endurance=False, wifi_unplugged=False, standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
-                 wifi_callbacks, wifi_callbacks_power, wifi_endurance, wifi_unplugged)) <= 1,
+                 wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power
-    wifi_callbacks = wifi_callbacks or wifi_callbacks_power
+    wifi_callbacks = wifi_callbacks or wifi_callbacks_power or wifi_callbacks_unplugged
     wifi_resume = wifi_resume or wifi_resume_power
     wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance or wifi_unplugged
+    wifi_unplugged = wifi_unplugged or wifi_callbacks_unplugged
     wakes = 30 if wifi_endurance else 3
     require(not (wifi_endurance or wifi_unplugged) or standby is not None, "Missing standby report")
     if standby is not None:
@@ -373,8 +375,14 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         require(len(unplugged) == count * len(expected), "Missing or extra USB retention event")
         for i in range(0, len(records), width):
             begin, end = records[i][0], records[i + width - 1][0]
-            require([s for j, s in unplugged if begin < j < end] == expected,
+            events = [(j, s) for j, s in unplugged if begin < j < end]
+            require([s for _, s in events] == expected,
                     "USB or TCPM did not remain idle across the freeze")
+            if wifi_callbacks:
+                # The noirq resume runs while the TCPM alert IRQ is held.
+                hold, release = events[1][0], events[2][0]
+                require(all(line in lines[hold + 1:release] for line in USI_RECORDS),
+                        "USI resume outside the TCPM hold")
         result["unplugged"] = True
     else:
         require(not unplugged, "Unexpected detached USB controller test")
@@ -704,6 +712,8 @@ if __name__ == "__main__":
                          help="Require Wi-Fi restart after each wake, Power first then two timers")
     profile.add_argument("--wifi-unplugged", action="store_true",
                          help="Require USB detach and three timer wakes from the on-device kernel log")
+    profile.add_argument("--wifi-callbacks-unplugged", action="store_true",
+                         help="Require noirq callbacks during all three timer wakes after USB detach")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -724,6 +734,7 @@ if __name__ == "__main__":
                                 wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power,
                                 wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power,
                                 wifi_callbacks=args.wifi_callbacks, wifi_callbacks_power=args.wifi_callbacks_power,
+                                wifi_callbacks_unplugged=args.wifi_callbacks_unplugged,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

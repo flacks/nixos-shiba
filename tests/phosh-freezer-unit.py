@@ -86,14 +86,14 @@ USI20 = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 
 USI11 = "exynos-usi 10cb00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
 
 
-def with_callbacks(run):
+def with_callbacks(run, *, after=CL0 + "shiba-cl0: suspend "):
     lines = [BANNER, run[1] + " " + CALLBACKS_FLAG, USI20, USI11]
     for line in run[2:]:
         if line == DEVICES:
             lines.extend([CALLBACKS_REPORT, CALLBACKS_DEVICES])
         else:
             lines.append(line)
-        if line.startswith(CL0 + "shiba-cl0: suspend "):
+        if line.startswith(after):
             lines.extend([USI11, USI20])
     return lines
 
@@ -425,6 +425,42 @@ wrong = unplugged.copy()
 at = wrong.index(usb[1])
 wrong[at:at+2] = usb[2:0:-1]
 reject(wrong, wifi_unplugged=True, standby=usb_report)
+
+usb_callbacks = with_callbacks(unplugged, after=usb[1])
+usb_callbacks_good = dict(wifi_callbacks_good, unplugged=True)
+usb_profile = dict(wifi_callbacks_unplugged=True, standby=usb_report)
+assert report(capture(usb_callbacks), **usb_profile) == usb_callbacks_good
+split_command = [BANNER, unplugged[1] + " \\", "Kernel command line: " + CALLBACKS_FLAG]
+assert report(capture(split_command + usb_callbacks[2:]), **usb_profile) == usb_callbacks_good
+reject(usb_callbacks, wifi_callbacks_unplugged=True)
+reject(usb_callbacks, wifi_unplugged=True, standby=usb_report)
+reject(usb_callbacks, wifi_callbacks=True, standby=callback_standby)
+reject(unplugged, **usb_profile)
+reject(observed_callbacks, **usb_profile)
+reject(with_callbacks(unplugged), **usb_profile)  # USI outside the TCPM hold
+for bad in (dict(unplugged=False), dict(power=True), dict(cycles=[waited] * 2)):
+    reject(usb_callbacks, wifi_callbacks_unplugged=True, standby=dict(usb_report, **bad))
+for mode in ("wifi_callbacks", "wifi_callbacks_power", "wifi_unplugged", "wifi_endurance",
+             "wifi_cycles", "wifi_cycles_power", "power_wake"):
+    reject(usb_callbacks, **usb_profile, **{mode: True})
+for flag in (CALLBACKS_FLAG, "shiba.phosh_wifi_unplugged=1", WIFI_CYCLES_FLAG):
+    for bad in ("", flag[:-1] + "0", flag + " " + flag):
+        reject([BANNER, usb_callbacks[1].replace(flag, bad)] + usb_callbacks[2:], **usb_profile)
+for event in (allocation, detach, USI11, USI20):
+    wrong = usb_callbacks.copy()
+    wrong.remove(event)
+    reject(wrong, **usb_profile)
+    reject(usb_callbacks + [event], **usb_profile)
+for n in range(1, 4):
+    start = usb_callbacks.index(f"{CYCLE}{n} begin")
+    for event in usb:
+        at = usb_callbacks.index(event, start)
+        reject(usb_callbacks[:at] + usb_callbacks[at + 1:], **usb_profile)
+    wrong = usb_callbacks.copy()
+    at = wrong.index(usb[1], start)
+    wrong[at], wrong[at + 1] = wrong[at + 1], wrong[at]
+    reject(wrong, **usb_profile)
+
 endurance.insert(2, allocation)
 for n in range(30):
     at = endurance.index(ping(44 + n, 150 + n * 30)) + 1
@@ -478,7 +514,8 @@ for flag in (CALLBACKS_FLAG, WIFI_CYCLES_FLAG, RESUME_FLAG, POWER_FLAG):
 for n in range(1, 4):
     reject(with_callbacks(resume_run(n, each=True)), wifi_callbacks=True)
     for run, profile in ((WIFI_CALLBACKS, dict(wifi_callbacks=True)),
-                         (WIFI_CALLBACKS_POWER, dict(wifi_callbacks_power=True))):
+                         (WIFI_CALLBACKS_POWER, dict(wifi_callbacks_power=True)),
+                         (usb_callbacks, usb_profile)):
         start = run.index(f"{CYCLE}{n} begin")
         end = run.index(FREEZE[-1], start)
         for event in (USI11, USI20, CALLBACKS_REPORT, CALLBACKS_DEVICES):
@@ -890,6 +927,7 @@ with tempfile.TemporaryDirectory() as tmp:
     long_path.write_text(json.dumps(long_report))
     unplugged_path = Path(tmp) / "unplugged.json"
     unplugged_path.write_text(json.dumps(usb_report))
+    usb_args = ["--wifi-callbacks-unplugged", "--standby-report", str(unplugged_path)]
     callback_path = Path(tmp) / "callbacks.json"
     callback_path.write_text(json.dumps(callback_standby))
     for raw, flags, expected in (
@@ -913,6 +951,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(WIFI_CALLBACKS), ["--wifi-cycles"], None),
             (capture(unplugged), ["--wifi-unplugged", "--standby-report", str(unplugged_path)], usb_good),
             (capture(unplugged), ["--wifi-unplugged"], None),
+            (capture(usb_callbacks), usb_args, usb_callbacks_good),
+            (capture(usb_callbacks), ["--wifi-callbacks-unplugged"], None),
+            (capture(usb_callbacks), usb_args + ["--wifi-callbacks-power"], None),
+            (capture(usb_callbacks), usb_args + ["--wifi-unplugged"], None),
+            (capture(usb_callbacks), ["--wifi-callbacks-u", *usb_args[1:]], None),
+            (capture(unplugged), usb_args, None),
             (capture(endurance), ["--wifi-endurance", "--standby-report", str(long_path)], long_good),
             (capture(endurance), ["--wifi-endurance"], None),
             (capture(overlap), observe, wifi_cycles_power_good),

@@ -18,7 +18,9 @@ CLIENT = Path("/nix/store/" + "a" * 32 + "-shiba-station-tools/bin/shiba-station
 NOTES = b"N" * 84
 INTERPRETER = b"/nix/store/" + b"c" * 32 + b"-python3-minimal-3.14.8/bin/python3"
 TIMINGS = {f"cpu{cpu}_{work}_ns": 1 for cpu in (0, 4, 8) for work in ("loop", "small", "large")}
-CALLBACK_ACTIONS = ("phosh-wifi-callbacks", "phosh-wifi-callbacks-power")
+WIRED_CALLBACKS = ("phosh-wifi-callbacks", "phosh-wifi-callbacks-power")
+CALLBACK_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
+CALLBACK_ACTIONS = (*WIRED_CALLBACKS, CALLBACK_UNPLUGGED)
 STANDBY = ("phosh-standby", "phosh-power-standby", "phosh-endurance", "phosh-unplugged", *CALLBACK_ACTIONS)
 STANDBY_OPS = STANDBY + ("standby-result",)
 ENDURANCE = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
@@ -26,7 +28,8 @@ UNPLUGGED = b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\
 CALLBACKS = b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n"
 CALLBACK_MARKER = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
 POWER_MARKER = b"freeze-1-power\0"
-EXTRA = {"phosh-endurance": ENDURANCE, "phosh-unplugged": UNPLUGGED, **dict.fromkeys(CALLBACK_ACTIONS, CALLBACKS)}
+EXTRA = {"phosh-endurance": ENDURANCE, "phosh-unplugged": UNPLUGGED, **dict.fromkeys(WIRED_CALLBACKS, CALLBACKS),
+         CALLBACK_UNPLUGGED: CALLBACKS + UNPLUGGED}
 RESTART = b"phosh Wi-Fi restart after thaw\n"
 ONLINE = b'{"ok":true,"active":true,"associated":true,"ipv4":true}'
 
@@ -191,9 +194,10 @@ class Relay(unittest.TestCase):
                 self.assertIn("systemd.mask=shiba-wifi-boot.service", guard)
                 if op in CALLBACK_ACTIONS:
                     self.assertIn("shiba.phosh_callbacks=1", guard)
+                if op in WIRED_CALLBACKS:
                     self.assertNotIn("printk: log buffer data", guard)
                 elif op in EXTRA:
-                    self.assertIn("shiba.phosh_wifi_" + op.split("-")[1] + "=1", guard)
+                    self.assertIn("shiba.phosh_wifi_" + op.split("-")[-1] + "=1", guard)
                     self.assertIn("printk: log buffer data", guard)
                     self.assertIn("4194304", guard)
                     self.assertNotIn("log_buf_len", guard)
@@ -231,7 +235,7 @@ class Relay(unittest.TestCase):
                 (self.root / "Image").write_bytes(image + markers)
                 mode = b"power\n" if power else b"timer\n"
                 expected = {"armed": True, "power": power}
-                if op == "phosh-unplugged":
+                if op in ("phosh-unplugged", CALLBACK_UNPLUGGED):
                     mode = b"unplugged\n"
                     expected["unplugged"] = True
                 self.get.reset_mock()
@@ -269,7 +273,7 @@ class Relay(unittest.TestCase):
                         trial.replace(b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y\n", b""),
                         trial.replace(b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n", b"")):
             config.write_bytes(invalid)
-            for op in CALLBACK_ACTIONS:
+            for op in WIRED_CALLBACKS:
                 with self.subTest(invalid=invalid, op=op), self.assertRaises(ValueError):
                     self.remote(op, args=SimpleNamespace(round=None))
         config.write_bytes(trial)
@@ -283,6 +287,54 @@ class Relay(unittest.TestCase):
                 self.remote(op, args=SimpleNamespace(round=number))
         self.check.assert_not_called()
         self.endpoint.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_callbacks_unplugged_kernel_and_rounds(self):
+        self.standby_image()
+        config = self.root / "config"
+        short = config.read_bytes()
+        trial = short + CALLBACKS + UNPLUGGED
+        for invalid in (short, short + UNPLUGGED, short + CALLBACKS, short + ENDURANCE,
+                        trial + b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\n", trial + CALLBACKS,
+                        trial + b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\n",
+                        trial.replace(b"CONFIG_LOG_BUF_SHIFT=22", b"CONFIG_LOG_BUF_SHIFT=17"),
+                        trial.replace(b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", b""),
+                        trial.replace(b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y\n", b"")):
+            config.write_bytes(invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.remote(CALLBACK_UNPLUGGED, args=SimpleNamespace(round=None))
+        config.write_bytes(trial)
+        for op in (*WIRED_CALLBACKS, "phosh-standby", "phosh-power-standby", "phosh-unplugged",
+                   "phosh-endurance", "phosh-cycle", "phosh-power-cycle", "phosh-rejoin", "phosh-power-rejoin"):
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                self.remote(op, args=SimpleNamespace(round=1 if op.endswith("rejoin") else None))
+        for op, number in (("awake-start", 2), ("awake-stop", 2), ("awake-stop", 3), ("awake-stop", 31)):
+            with self.subTest(op=op, number=number), self.assertRaises(ValueError):
+                self.remote(op, args=SimpleNamespace(round=number))
+        self.check.assert_not_called()
+        self.endpoint.assert_not_called()
+        self.get.assert_not_called()
+
+    def test_callbacks_unplugged_image(self):
+        self.standby_image()
+        config = self.root / "config"
+        config.write_bytes(config.read_bytes() + CALLBACKS + UNPLUGGED)
+        image = self.root / "Image"
+        base = image.read_bytes()
+        for marker in (b"", CALLBACK_MARKER * 2, CALLBACK_MARKER + POWER_MARKER, CALLBACK_MARKER + POWER_MARKER * 2):
+            image.write_bytes(base + marker)
+            for op in (CALLBACK_UNPLUGGED, "standby-result", "launch"):
+                self.endpoint.reset_mock()
+                with self.subTest(op=op, marker=marker), self.assertRaises(ValueError):
+                    self.remote(op, args=SimpleNamespace(round=None, country="US"))
+                self.endpoint.assert_called_once()
+        image.write_bytes(base + CALLBACK_MARKER)
+        self.endpoint.side_effect = [NOTES, b'{"ok":true,"active":false,"associated":false,"ipv4":false}', b""]
+        self.assertEqual(self.remote("awake-stop", args=SimpleNamespace(round=4)), {"activated": False})
+        command, payload = self.endpoint.call_args.args
+        self.assertIn("shiba.phosh_callbacks=1", command[-1])
+        self.assertIn("shiba.phosh_wifi_unplugged=1", command[-1])
+        self.assertFalse(payload)
         self.get.assert_not_called()
 
     def test_callbacks_power_marker_before_profile(self):
@@ -406,10 +458,10 @@ class Relay(unittest.TestCase):
         read = Path.read_bytes
         with (patch.object(Path, "read_bytes", lambda p: b"station" if p == CLIENT else read(p)),
               patch.dict(wifi["awake_radio"].__globals__, activation_frames=lambda _: b"frames")):
-            for extra in (ENDURANCE, CALLBACKS):
+            for extra in (ENDURANCE, CALLBACKS, CALLBACKS + UNPLUGGED):
                 self.get.reset_mock()
                 config.write_bytes(short + extra)
-                image.write_bytes(base + (CALLBACK_MARKER if extra == CALLBACKS else b""))
+                image.write_bytes(base + (CALLBACK_MARKER if CALLBACKS in extra else b""))
                 self.endpoint.side_effect = [NOTES, b'{"ok":true,"active":false,"associated":false,"ipv4":false}',
                                              b"", NOTES, ONLINE]
                 self.assertEqual(self.remote("awake-start", args=args), {"activated": True})
@@ -420,9 +472,10 @@ class Relay(unittest.TestCase):
                 self.assertTrue(self.remote("online")["ipv4"])
                 self.get.assert_called_once_with()
                 command, payload = self.endpoint.call_args.args
-                self.assertEqual("printk: log buffer data" in command[-1], extra == ENDURANCE)
-                self.assertEqual("4194304" in command[-1], extra == ENDURANCE)
-                self.assertEqual("shiba.phosh_callbacks=1" in command[-1], extra == CALLBACKS)
+                self.assertEqual("printk: log buffer data" in command[-1], extra != CALLBACKS)
+                self.assertEqual("4194304" in command[-1], extra != CALLBACKS)
+                self.assertEqual("shiba.phosh_callbacks=1" in command[-1], CALLBACKS in extra)
+                self.assertEqual("shiba.phosh_wifi_unplugged=1" in command[-1], UNPLUGGED in extra)
                 self.assertTrue(command[-1].endswith("shiba-station online"))
                 self.assertEqual(payload, b"synthetic-profile")
 

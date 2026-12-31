@@ -2533,6 +2533,57 @@ The test covers timer wake and network recovery with the cable
 removed. The controllers kept power, driver noirq callbacks were
 skipped and the test did not measure battery drain.
 
+#### Driver callbacks with USB unplugged
+
+Use this separate three-wake image to run the same battery test with
+the [driver noirq callbacks](#driver-callbacks-with-interrupts-suspended).
+Follow the [unplugged procedure](#testing-wi-fi-recovery-with-usb-unplugged)
+above, using these names for the build, phone and log reader.
+
+| Step | Setting |
+| --- | --- |
+| Kernel build expression | `$profile.stablePhoshWifiCallbacksUnpluggedKernel` |
+| Image test and packer option | `--phosh-wifi-callbacks-unplugged` |
+| Private output filename | `phosh-wifi-callbacks-unplugged.img` |
+| Station action after the wired traffic check | `resume_station phosh-wifi-callbacks-unplugged --country US --firmware "$private/firmware" --regdb "$regdb"` |
+| Log verification after radio shutdown | `python3 -IB tests/phosh-freezer.py --wifi-callbacks-unplugged --standby-report "$capture.standby.json" "$capture.dmesg"` |
+
+Keep `--defer-wifi` on the packer. Wait for the worker to report
+`armed` and `unplugged` before removing the cable. Leave the buttons
+alone. The Power IRQ stays armed, but a button wake fails this test.
+The kernel omits the wired `freeze-1-power` request.
+
+Each cycle must run six suspend and eight resume callbacks. The two
+USI controllers must report their preserved settings while Linux is
+holding the Type-C interrupt. The kernel stores these records in its
+4 MiB log while serial is disconnected. Save the full kernel log on
+the same boot after the fourth radio shutdown.
+
+On December 31 the Pixel stayed unplugged for 415 seconds. That
+interval included radio shutdowns, freezes, network checks and time
+waiting for the cable. The table shows the longer timer wait in each
+cycle and the time to IPv4 after the freezer returned to userspace.
+
+| Wake | Timer return | Thaw to IPv4 |
+| --- | ---: | ---: |
+| 1 | 7.188 s | 16.29 s |
+| 2 | 7.168 s | 16.38 s |
+| 3 | 7.168 s | 16.41 s |
+
+All three wakes passed DNS and HTTPS. Every cycle completed 710
+devices, restored all 428 noirq entries and unmasked 13 interrupts.
+The kernel recorded the six suspend and eight resume callbacks,
+including both USI reports inside each Type-C interrupt hold.
+UFS issued no commands while frozen. Phosh stayed locked with the
+same shell and keyboard processes.
+
+USB reconnected on the same boot with no Type-C errors. After the
+third wake the Pixel sent and received 415.6/434.0 Mbit/s, then
+445.0/442.0 Mbit/s after a forced Wi-Fi reconnect. The reconnect
+added one transmit drop. The transfers added no drops or errors.
+USB and storage remained powered. This run measured wake and network
+recovery only. Battery current remains unmeasured for this profile.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

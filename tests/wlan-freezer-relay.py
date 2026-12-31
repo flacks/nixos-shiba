@@ -424,7 +424,7 @@ class FreezerRelay(unittest.TestCase):
             action = "phosh-endurance"
         expected = {"armed": True, "power": power}
         if unplugged:
-            action = "phosh-unplugged"
+            action = "phosh-wifi-callbacks-unplugged" if callbacks else "phosh-unplugged"
             expected["unplugged"] = True
             self.base.write("mode", mode or b"unplugged\n")
         self.assertEqual(self.cycle(action), expected)
@@ -518,6 +518,13 @@ class FreezerRelay(unittest.TestCase):
 
     def test_unplugged_complete(self):
         self.standby(unplugged=True)
+        self.check_unplugged_result()
+
+    def test_callbacks_unplugged_complete(self):
+        self.standby(unplugged=True, callbacks=True)
+        self.check_unplugged_result()
+
+    def check_unplugged_result(self):
         progress = self.folder / "progress.json"
         done = b'{"completed": 3, "failed": false, "round": 3, "stage": "complete"}\n'
         with self.assertRaises(ValueError):
@@ -552,6 +559,36 @@ class FreezerRelay(unittest.TestCase):
     def test_unplugged_wrong_arm(self):
         with self.assertRaises(ValueError):
             self.standby(mode=b"timer\n", unplugged=True)
+
+    def test_callbacks_unplugged_wrong_arm(self):
+        with self.assertRaises(ValueError):
+            self.standby(mode=b"timer\n", callbacks=True, unplugged=True)
+
+    def test_callbacks_unplugged_boot_checks(self):
+        self.individual_wakes(1, callbacks=True, unplugged=True)
+        self.args.round = None
+        cmdline = self.root / "proc/cmdline"
+        flags = cmdline.read_bytes().strip()
+        for key in (b"shiba.phosh_callbacks=1", b"shiba.phosh_wifi_unplugged=1",
+                    b"shiba.phosh_wifi_cycles=1", b"shiba.phosh_wifi_resume=1"):
+            for invalid in (flags.replace(key, b""), flags + b" " + key, flags.replace(key, key[:-2]),
+                            flags.replace(key, key[:-1] + b"0")):
+                cmdline.write_bytes(invalid + b"\n")
+                with self.subTest(flags=invalid), self.assertRaises(ValueError):
+                    self.cycle("phosh-wifi-callbacks-unplugged")
+        cmdline.write_bytes(flags + b" shiba.phosh_wifi_endurance=1\n")
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-wifi-callbacks-unplugged")
+        cmdline.write_bytes(flags + b"\n")
+        self.base.write("log", START)
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-wifi-callbacks-unplugged")
+        self.individual_wakes(1, unplugged=True)
+        self.args.round = None
+        cmdline.write_bytes(flags + b"\n")
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-unplugged")
+        self.get.assert_not_called()
 
     def test_unplugged_boot_checks(self):
         self.individual_wakes(1, unplugged=True)

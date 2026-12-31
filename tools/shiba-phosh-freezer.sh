@@ -25,7 +25,7 @@ wifi_unplugged=0
 observe_reload=0
 power_irq=
 if (($#)); then
-    if [[ $1 == --wifi-unplugged ]]; then
+    if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
         wifi_cycle=$2
         wifi_unplugged=1
@@ -55,7 +55,7 @@ if (($#)); then
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
-        --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power)
+        --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|--wifi-callbacks-unplugged)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -63,7 +63,7 @@ if (($#)); then
         --idle-loop|--callbacks-idle) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --callbacks|--noirq)
-            if [[ $1 == --callbacks || $1 == --callbacks-idle || $1 == --wifi-callbacks || $1 == --wifi-callbacks-power ]]; then callbacks=1; fi
+            if [[ $1 == --callbacks || $1 == --callbacks-idle || $1 == --wifi-callbacks* ]]; then callbacks=1; fi
             noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
@@ -372,7 +372,8 @@ callback_report() {
     # Each completed earlier Wi-Fi cycle must end in a radio restart.
     # The current cycle stops just before the worker is allowed to restart it.
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
-        -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" -v key="$wifi_resume_power" '
+        -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
+        -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -397,8 +398,8 @@ callback_report() {
         }
         /shiba-dpm: power_irq=/ {
             split($6, t, "=")
-            # Only a prior first wake may have either source.
-            timer = completed || (prior ? $5=="fallback=1" : !key)
+            # Only a prior first wake on USB may have either source.
+            timer = unplugged || completed || (prior ? $5=="fallback=1" : !key)
             if (step!="power" || !in_window(timer ? 7000000 : 250000, t[2], timer ? 7500000 : 7000000) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step="callbacks"

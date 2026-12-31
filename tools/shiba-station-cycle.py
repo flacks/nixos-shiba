@@ -105,11 +105,14 @@ ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 CALLBACKS = "phosh-wifi-callbacks"
 CALLBACKS_POWER = "phosh-wifi-callbacks-power"
+CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
+UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED)
 FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
-            CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power"}
-STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED, CALLBACKS, CALLBACKS_POWER)
+            CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
+            CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged"}
+STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
 
@@ -271,7 +274,7 @@ def preflight(station, number, phosh, *, detached=False):
             require(detached)
         elif phosh == CALLBACKS_POWER:
             require(detached and number == 1)
-        elif phosh in (UNPLUGGED, CALLBACKS):
+        elif phosh in (*UNPLUGGED_MODES, CALLBACKS):
             require(detached and number <= 3)
         elif phosh in REJOIN:
             require(number <= 3 and (number == 1 or phosh == "phosh-rejoin"))
@@ -598,7 +601,8 @@ def standby(boot, station, wifi, mode, locks, folder):
     require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700)
     require(info.st_uid == os.geteuid() and info.st_dev == station["RUN"].stat().st_dev)
     names = ["ready", "result"]
-    if mode == UNPLUGGED:
+    unplugged = mode in UNPLUGGED_MODES
+    if unplugged:
         names.extend(["progress.json", "unplugged.json"])
     for name in names:
         path = folder / name
@@ -607,7 +611,7 @@ def standby(boot, station, wifi, mode, locks, folder):
     state = dict(stage="preflight", round=0, completed=0, failed=False)
 
     def stage(name, number=0):
-        if mode == UNPLUGGED:
+        if unplugged:
             state.update(stage=name, round=number, completed=max(0, number - 1))
             if name in ("publish", "complete"):
                 state["completed"] = number
@@ -617,7 +621,7 @@ def standby(boot, station, wifi, mode, locks, folder):
         stage("preflight")
         standby_rounds(boot, station, wifi, mode, locks, folder, stage)
     except Exception:
-        if mode == UNPLUGGED:
+        if unplugged:
             record(progress, dict(state, failed=True))
         raise
 
@@ -625,8 +629,9 @@ def standby(boot, station, wifi, mode, locks, folder):
 def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
     ready, result = folder / "ready", folder / "result"
     count = ENDURANCE_ROUNDS if mode == ENDURANCE else 3
-    timer = mode if mode in (ENDURANCE, UNPLUGGED) else "phosh-rejoin"
-    if mode in (CALLBACKS, CALLBACKS_POWER):
+    unplugged = mode in UNPLUGGED_MODES
+    timer = mode if mode in NUMBERED else "phosh-rejoin"
+    if mode == CALLBACKS_POWER:
         timer = CALLBACKS
     freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
     rounds = [dict(freezer=freezer, keys=keys,
@@ -636,7 +641,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
     first = {"phosh-power-standby": "phosh-power-rejoin", CALLBACKS_POWER: CALLBACKS_POWER}.get(mode, timer)
     preflight(station, 1, first, detached=True)
     current = station_state(station, 1, first)
-    if first == UNPLUGGED:
+    if unplugged:
         irq, baseline = unplug(ready, stage)
     elif first in FIRST_KEY:
         with side_key(keys, power=False):
@@ -658,17 +663,17 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
             time.sleep(1)
         phosh = first if number == 1 else timer
         preflight(station, number, phosh, detached=True)
-        if mode == UNPLUGGED:
+        if unplugged:
             check_unplugged(usb_snapshot(), irq, baseline)
         stage("radio-stop", number)
         reports.append(run_round(station, locks, number, phosh, scripts, data, expected=current,
-                                 stage=stage if mode == UNPLUGGED else None))
+                                 stage=stage if unplugged else None))
         stage("network", number)
         current = check_network(station, number + 1, phosh)
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
         services.add(current[1])
-        if mode == UNPLUGGED:
+        if unplugged:
             stage("after-round", number)
             check_unplugged(usb_snapshot(), irq, baseline)
     stage("publish", count)
