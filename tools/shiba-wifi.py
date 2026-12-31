@@ -110,11 +110,12 @@ METER = "phosh-wifi-meter"
 METER_LONG = "phosh-wifi-meter-long"
 TICKS = "phosh-wifi-ticks"
 DOMAINS = "phosh-wifi-domains"
+GPU_METER = "phosh-wifi-gpu-meter"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
-STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED,
-                            CALLBACKS_UNPLUGGED, CALLBACKS_UNPLUGGED_POWER, METER, METER_LONG, TICKS, DOMAINS)
+STANDBY = STANDBY_SHORT + (CALLBACKS, CALLBACKS_POWER, ENDURANCE, UNPLUGGED, CALLBACKS_UNPLUGGED,
+                            CALLBACKS_UNPLUGGED_POWER, METER, METER_LONG, TICKS, DOMAINS, GPU_METER)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -605,7 +606,7 @@ check_freezes() {
 def standby_mode(action):
     if action == CALLBACKS_UNPLUGGED_POWER:
         return b"unplugged-power"
-    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED, METER, METER_LONG, TICKS, DOMAINS):
+    if action in (UNPLUGGED, CALLBACKS_UNPLUGGED, METER, METER_LONG, TICKS, DOMAINS, GPU_METER):
         return b"unplugged"
     return b"power" if action in ("phosh-power-standby", CALLBACKS_POWER) else b"timer"
 
@@ -921,7 +922,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     meter_long = trial(b"CONFIG_SHIBA_PHOSH_METER_LONG_TEST=")
     ticks = trial(b"CONFIG_SHIBA_PHOSH_TICK_TEST=")
     domains = trial(b"CONFIG_SHIBA_PHOSH_DOMAIN_TEST=")
-    if domains and not ticks:
+    gpu_meter = trial(b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=")
+    if (gpu_meter and not domains) or (domains and not ticks):
         raise ValueError
     if ticks:
         lines = config.splitlines()
@@ -954,7 +956,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
         elif unplugged or callbacks:
-            if ticks:
+            if gpu_meter:
+                cycle_modes = (GPU_METER,) + RESULT
+            elif ticks:
                 cycle_modes = (DOMAINS if domains else TICKS,) + RESULT
             elif meter:
                 cycle_modes = (METER_LONG if meter_long else METER,) + RESULT
@@ -1055,7 +1059,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             image.count(b"shiba-cl0: pre-thaw left=%u") != int(meter_long) or
             image.count(b"shiba-dpm: tickless=%u arch_timer_irqs=") != int(ticks) or
             image.count(b"shiba-dpm: domains=") != int(domains) or
-            (domains and b"shiba-dpm: domains=%02x,%02x,%02x,%02x,%02x\n" not in image)):
+            (domains and b"shiba-dpm: domains=%02x,%02x,%02x,%02x,%02x\n" not in image) or
+            image.count(b"shiba-dpm: gpu_meter=") != int(gpu_meter) or
+            (gpu_meter and b"shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n" not in image)):
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1

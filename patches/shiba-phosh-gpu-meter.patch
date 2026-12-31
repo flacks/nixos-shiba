@@ -1,0 +1,306 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -3102,0 +3103,6 @@
++#ifdef CONFIG_SHIBA_PHOSH_GPU_METER_TEST
++	/* ACPM may sleep. Bracket the entire transition outside UFS locks. */
++	ret = shiba_gpu_meter_start();
++	if (ret)
++		return ret;
++#endif
+@@ -3117,0 +3124,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_GPU_METER_TEST
++	struct shiba_gpu_sample gpu;
++#endif
+@@ -3123,0 +3133,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_GPU_METER_TEST
++	if (shiba_gpu_meter_stop(ret ? NULL : &gpu))
++		return -EIO;
++#endif
+@@ -3130,0 +3144,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_GPU_METER_TEST
++	pr_info("shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n",
++		gpu.elapsed_us, gpu.count, gpu.g3d, gpu.l2, gpu.aoc);
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -539,0 +540,11 @@
++config SHIBA_PHOSH_GPU_METER_TEST
++	bool "Measure two Shiba GPU rails across the tickless idle test"
++	depends on SHIBA_PHOSH_DOMAIN_TEST
++	depends on I2C_SHIBA_ACPM=y && EXYNOS_ACPM_PROTOCOL=y
++	help
++	  For a temporary Shiba test boot only. Require the idle S2MPG15
++	  power meter with its original sensor routing. Enable and latch
++	  it around device PM, read G3D, G3D L2 and an AoC control, then
++	  disable it and verify the configuration. Latches consume the
++	  accumulations of all channels. Leave off for installed images.
++
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -36,0 +37 @@
++obj-$(CONFIG_SHIBA_PHOSH_GPU_METER_TEST) += shiba-gpu-meter.o
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -22,0 +23,9 @@
++#ifdef CONFIG_SHIBA_PHOSH_GPU_METER_TEST
++struct shiba_gpu_sample {
++	u64 elapsed_us, g3d, l2, aoc;
++	u32 count;
++};
++
++int shiba_gpu_meter_start(void);
++int shiba_gpu_meter_stop(struct shiba_gpu_sample *sample);
++#endif
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-gpu-meter.c
+@@ -0,0 +1,250 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Shiba suspend experiment. Only the S2MPG15 meter bank is accessible. */
++#include <linux/delay.h>
++#include <linux/firmware/samsung/exynos-acpm-protocol.h>
++#include <linux/ktime.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/soc/samsung/shiba-noirq.h>
++#include <linux/unaligned.h>
++
++#define METER_BANK	0x0a
++#define METER_CTRL1	0x08
++#define METER_CTRL2	0x09
++#define METER_ENABLE	BIT(0)
++#define METER_LATCH	BIT(7)
++#define ACC_MODE	0x0b
++#define MUXSEL0		0x11
++#define ACC_SUM(ch)	(0x63 + 6 * (ch))
++#define ACC_COUNT	0xab
++
++/* Only the freezer owner may start or stop. Serialize teardown as well. */
++static DEFINE_MUTEX(meter_lock);
++static struct acpm_handle *meter;
++static ktime_t opening;
++static bool restore_needed;
++
++static int meter_read(u8 reg, u8 len, u8 *bytes)
++{
++	return meter->ops->pmic.bulk_read(meter, 2, METER_BANK, reg, 1, len, bytes);
++}
++
++static int meter_update(u8 reg, u8 mask, u8 value)
++{
++	return meter->ops->pmic.update_reg(meter, 2, METER_BANK, reg, 1, value, mask);
++}
++
++/*
++ * Reject another owner, an outstanding latch, a different sample rate
++ * or a changed sensor route. Do not program the mux or BUCK enables.
++ * All accumulators in power mode, internal sampling at 125 Hz.
++ */
++static int meter_check(bool enabled)
++{
++	static const u8 modes[] = { 0, 0, 0xff, 0x0f, 0xbb, 0x09 };
++	static const u8 mux[] = {
++		0x01, 0x02, 0x04, 0x05, 0x08, 0x09,
++		0x22, 0x06, 0x35, 0x5c, 0x5d, 0x0c,
++	};
++	u8 ctrl[2], mode[sizeof(modes)], route[sizeof(mux)];
++	int ret;
++
++	ret = meter_read(METER_CTRL1, sizeof(ctrl), ctrl);
++	if (ret)
++		return ret;
++	if (ctrl[0] != (enabled ? 0x31 : 0x30) || ctrl[1] != 0x3a)
++		return -EBUSY;
++	ret = meter_read(ACC_MODE, sizeof(mode), mode);
++	if (!ret)
++		ret = meter_read(MUXSEL0, 8, route);
++	if (!ret)
++		ret = meter_read(MUXSEL0 + 8, 4, route + 8);
++	if (ret)
++		return ret;
++	if (memcmp(mode, modes, sizeof(mode)) || memcmp(route, mux, sizeof(route)))
++		return -EINVAL;
++	return 0;
++}
++
++static int meter_latch(ktime_t *stamp)
++{
++	ktime_t start = ktime_get_boottime();
++	u8 ctrl;
++	int ret;
++
++	ret = meter_update(METER_CTRL2, METER_LATCH, METER_LATCH);
++	if (ret)
++		return ret;
++	for (;;) {
++		ret = meter_read(METER_CTRL2, 1, &ctrl);
++		if (ret)
++			return ret;
++		*stamp = ktime_get_boottime();
++		if (ktime_us_delta(*stamp, start) > 160000)
++			return -ETIMEDOUT;
++		if (!(ctrl & METER_LATCH))
++			return ctrl == 0x3a ? 0 : -EIO;
++		usleep_range(1000, 2000);
++	}
++}
++
++static int meter_sum(u8 channel, u64 *sum)
++{
++	u8 bytes[6];
++	int ret;
++
++	ret = meter_read(ACC_SUM(channel), sizeof(bytes), bytes);
++	if (ret)
++		return ret;
++	*sum = get_unaligned_le32(bytes) | (u64)bytes[4] << 32 | (u64)(bytes[5] & 1) << 40;
++	return 0;
++}
++
++static int meter_collect(struct shiba_gpu_sample *sample)
++{
++	ktime_t closing;
++	u8 bytes[3];
++	int ret;
++
++	ret = meter_check(true);
++	if (!ret)
++		ret = meter_latch(&closing);
++	if (!ret)
++		ret = meter_read(ACC_COUNT, sizeof(bytes), bytes);
++	if (ret)
++		return ret;
++
++	/* Latching resets all accumulators. Allow 5% around 8 ms/sample. */
++	sample->elapsed_us = ktime_us_delta(closing, opening);
++	sample->count = get_unaligned_le24(bytes) & GENMASK(19, 0);
++	if (sample->elapsed_us < 17000000 || sample->elapsed_us > 23000000 ||
++	    sample->count * 800000ULL < sample->elapsed_us * 95 ||
++	    sample->count * 800000ULL > sample->elapsed_us * 105)
++		return -ERANGE;
++
++	ret = meter_sum(1, &sample->g3d);
++	if (!ret)
++		ret = meter_sum(4, &sample->l2);
++	if (!ret)
++		ret = meter_sum(5, &sample->aoc);
++	if (!ret && !sample->aoc)
++		return -ENODATA;
++	return ret;
++}
++
++static int meter_restore(void)
++{
++	int ret;
++
++	if (!restore_needed)
++		return 0;
++
++	/* A failed transport can still have applied the masked update. */
++	for (int attempt = 0; attempt < 2; attempt++) {
++		ret = meter_update(METER_CTRL1, METER_ENABLE, 0);
++		if (!ret)
++			ret = meter_check(false);
++		if (!ret) {
++			restore_needed = false;
++			return 0;
++		}
++	}
++	pr_err("shiba-gpu-meter: restore failed: %d\n", ret);
++	return ret;
++}
++
++int shiba_gpu_meter_start(void)
++{
++	int ret;
++
++	guard(mutex)(&meter_lock);
++	if (!meter || restore_needed)
++		return -EBUSY;
++	ret = meter_check(false);
++	if (ret)
++		return ret;
++	restore_needed = true;
++	ret = meter_update(METER_CTRL1, METER_ENABLE, METER_ENABLE);
++	if (!ret)
++		ret = meter_check(true);
++	if (!ret) {
++		/* Discard the startup interval, including any stale data. */
++		msleep(64);
++		ret = meter_latch(&opening);
++	}
++	if (ret && meter_restore())
++		return -EIO;
++	return ret;
++}
++
++int shiba_gpu_meter_stop(struct shiba_gpu_sample *sample)
++{
++	int ret;
++
++	guard(mutex)(&meter_lock);
++	if (!meter || !restore_needed)
++		return -ENODEV;
++	ret = sample ? meter_collect(sample) : 0;
++	if (meter_restore())
++		return -EIO;
++	if (ret)
++		pr_warn("shiba-gpu-meter: sample failed: %d\n", ret);
++	return ret;
++}
++
++static int shiba_meter_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	u32 ipc, speedy, reg;
++	int ret;
++
++	if (!of_machine_is_compatible("google,ZUMA SHIBA") ||
++	    !dev->parent || !dev->parent->driver ||
++	    strcmp(dev->parent->driver->name, "i2c-acpm") ||
++	    strcmp(dev_name(dev->parent), "acpm_mfd_bus@15510000") ||
++	    of_property_read_u32(dev->of_node, "reg", &reg) || reg != 0x2f ||
++	    of_property_read_u32(dev->of_node, "acpm-ipc-channel", &ipc) || ipc != 2 ||
++	    of_property_read_u32(dev->of_node, "acpm-speedy-channel", &speedy) || speedy != 1)
++		return -ENODEV;
++
++	guard(mutex)(&meter_lock);
++	if (meter)
++		return -EBUSY;
++	meter = dev_get_drvdata(dev->parent);
++	if (!meter)
++		return -EPROBE_DEFER;
++	ret = meter_check(false);
++	if (ret) {
++		meter = NULL;
++		return dev_err_probe(dev, ret, "unexpected meter configuration\n");
++	}
++	dev_info(dev, "meter idle, G3D, L2 and AoC power routes verified\n");
++	return 0;
++}
++
++static void shiba_meter_cleanup(struct platform_device *pdev)
++{
++	guard(mutex)(&meter_lock);
++	if (meter) {
++		meter_restore();
++		meter = NULL;
++	}
++}
++
++static const struct of_device_id shiba_meter_match[] = {
++	{ .compatible = "samsung,s2mpg15mfd" },
++	{}
++};
++
++static struct platform_driver shiba_meter_driver = {
++	.probe = shiba_meter_probe,
++	.remove = shiba_meter_cleanup,
++	.shutdown = shiba_meter_cleanup,
++	.driver = {
++		.name = "shiba-gpu-meter",
++		.of_match_table = shiba_meter_match,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(shiba_meter_driver);

@@ -91,6 +91,8 @@ RESTART = [DRIVER + event for event in (
 U32 = r"(0|[1-9][0-9]{0,9})"
 TICK_RECORD = re.compile(r"PM: shiba-dpm: tickless=([01]) arch_timer_irqs=" + ",".join([U32] * 9))
 DOMAIN_RECORD = re.compile(r"PM: shiba-dpm: domains=" + ",".join([r"([0-9a-f]{2})"] * 5))
+GPU_RECORD = re.compile(r"PM: shiba-dpm: gpu_meter=([1-9][0-9]{7}),([1-9][0-9]{3})," +
+                        ",".join([r"(0|[1-9][0-9]{0,12})"] * 3))
 PKTID = re.compile(rf"shiba wlan: pktid map=(ctrl|rx|tx) posted={U32} returned={U32} reclaimed={U32} errors=0")
 BATCH = re.compile(rf"shiba wlan: rx batch mapped={U32} empty={U32} tail={U32}")
 DRAIN = re.compile(rf"shiba wlan: packet drain refs=1 packets=(0|-?[1-9][0-9]{{0,9}}) pool={U32} pending=0 "
@@ -319,16 +321,17 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
            wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_meter_long=False,
-           wifi_tickless=False, wifi_periodic=False, wifi_domains=False, wifi_endurance=False,
+           wifi_tickless=False, wifi_periodic=False, wifi_domains=False, wifi_gpu_meter=False, wifi_endurance=False,
            wifi_unplugged=False, standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
                  wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_callbacks_unplugged_power,
-                 wifi_meter, wifi_meter_long, wifi_tickless, wifi_periodic, wifi_domains,
+                 wifi_meter, wifi_meter_long, wifi_tickless, wifi_periodic, wifi_domains, wifi_gpu_meter,
                  wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power or wifi_callbacks_unplugged_power
+    wifi_domains = wifi_domains or wifi_gpu_meter
     wifi_tickless = wifi_tickless or wifi_domains
     tickless = wifi_tickless if wifi_tickless or wifi_periodic else None
     wifi_meter_long = wifi_meter_long or tickless is not None
@@ -378,7 +381,8 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + callbacks + irq_timer + idle_loop + power
     count = wakes if idle_cycles else 1
-    width = expected + idle_cycles + 3 * wifi_meter + wifi_meter_long + (tickless is not None) + wifi_domains
+    width = (expected + idle_cycles + 3 * wifi_meter + wifi_meter_long + (tickless is not None) +
+             wifi_domains + wifi_gpu_meter)
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
     # Each USI parent reports the same registers at probe and resume_noirq.
     # Probe order can vary. Only the callback profiles can repeat those reports.
@@ -408,7 +412,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                                        late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer,
                                        idle_loop=idle_loop, power=power, power_timeout=power_timeout or timer_cycle,
                                        meter=wifi_meter, meter_long=wifi_meter_long, tickless=tickless,
-                                       domains=wifi_domains)
+                                       domains=wifi_domains, gpu_meter=wifi_gpu_meter)
         if pre_thaw:
             pre_thaws.append(pre_thaw)
         if not idle_cycles:
@@ -635,8 +639,26 @@ def timer_irqs(line, tickless, elapsed_us):
     return counts
 
 
+def gpu_meter_sample(line, waits_us):
+    match = GPU_RECORD.fullmatch(line)
+    require(match, "Missing or malformed GPU meter record")
+    elapsed_us, count, g3d, l2, aoc = map(int, match.groups())
+    # At 125 Hz each sample spans 8000 us. Test the 5% bounds without rounding.
+    require(17_000_000 <= elapsed_us <= 23_000_000 and elapsed_us >= waits_us and
+            abs(count * 8000 - elapsed_us) * 20 <= elapsed_us,
+            "Unexpected GPU meter interval or sample rate")
+    require(max(g3d, l2, aoc) < 2**41 and aoc, "Invalid rail sum or missing AoC reference")
+
+    def rail(total, iq30):
+        return dict(sum=total, average_mw=total * iq30 / (count << 30))
+
+    # S2MPG15 channels 1, 4 and 5 use BUCK2S, BUCK8S and BUCK9S respectively.
+    return dict(elapsed_us=elapsed_us, count=count, g3d=rail(g3d, 14749200),
+                g3d_l2=rail(l2, 7374600), aoc=rail(aoc, 7374600))
+
+
 def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, callbacks, irq_timer, idle_loop,
-                 power, power_timeout, meter, meter_long, tickless, domains):
+                 power, power_timeout, meter, meter_long, tickless, domains, gpu_meter):
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw] if not (meter_long and PING in line)),
             "Error during storage or task freeze")
@@ -759,7 +781,12 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
         dpm.update(("dpm_" + key, count) for key, count in zip(DEVPM_FIELDS, counts))
         expect(SCSI_RECORD)
     if prepare:
-        match = DPM_RECORD.fullmatch(take())
+        if gpu_meter:
+            gpu_pos, line = next(events)
+            dpm["dpm_gpu_meter"] = gpu_meter_sample(line, power_waits_us)
+        pos, line = next(events)
+        require(not gpu_meter or pos == gpu_pos + 1, "Detached GPU meter record")
+        match = DPM_RECORD.fullmatch(line)
         require(match, "Missing or malformed device preparation record")
         prepared, completed, prepare_calls, complete_calls = counts = tuple(map(int, match.groups()))
         require(prepared == completed <= 65535 and max(prepare_calls, complete_calls) <= prepared,
@@ -853,6 +880,8 @@ if __name__ == "__main__":
                          help="Check per-CPU timer IRQ counts during three long tickless meter trials")
     profile.add_argument("--wifi-domains", action="store_true",
                          help="Require five power domain masks during each long tickless meter trial")
+    profile.add_argument("--wifi-gpu-meter", action="store_true",
+                         help="Check GPU and AoC rail measurements alongside the power domain masks")
     profile.add_argument("--wifi-periodic", action="store_true",
                          help="Check per-CPU timer IRQ counts during three long periodic meter trials")
     profile.add_argument("--wifi-endurance", action="store_true",
@@ -880,7 +909,7 @@ if __name__ == "__main__":
                                 wifi_meter=args.wifi_meter,
                                 wifi_meter_long=args.wifi_meter_long,
                                 wifi_tickless=args.wifi_tickless, wifi_periodic=args.wifi_periodic,
-                                wifi_domains=args.wifi_domains,
+                                wifi_domains=args.wifi_domains, wifi_gpu_meter=args.wifi_gpu_meter,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

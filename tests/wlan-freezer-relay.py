@@ -39,6 +39,8 @@ TICK_CONFIG = (b"CONFIG_SHIBA_PHOSH_TICK_TEST=y\nCONFIG_NO_HZ_IDLE=y\nCONFIG_NO_
                b"CONFIG_TICK_ONESHOT=y\nCONFIG_HZ=250\n")
 DOMAIN_MARKER = b"shiba-dpm: domains=%02x,%02x,%02x,%02x,%02x\n"
 DOMAIN_CONFIG = b"CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y\n"
+GPU_METER_MARKER = b"shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n"
+GPU_METER_CONFIG = b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y\n"
 RETAINED = b"[  104.706330] " + RETAINED_MARKER
 WLUN = b"[  104.706342] " + WLUN_MARKER
 QUEUES = b"[  104.706352] " + QUEUE_MARKER
@@ -372,7 +374,7 @@ class FreezerRelay(unittest.TestCase):
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
     def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                         meter=False, meter_long=False, nohz=None, domains=False):
+                         meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False):
         self.phosh_setup()
         config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
         flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
@@ -397,6 +399,9 @@ class FreezerRelay(unittest.TestCase):
                 if domains:
                     image.write(DOMAIN_MARKER)
                     config += DOMAIN_CONFIG
+                if gpu_meter:
+                    image.write(GPU_METER_MARKER)
+                    config += GPU_METER_CONFIG
         if endurance:
             config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
             flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
@@ -431,10 +436,10 @@ class FreezerRelay(unittest.TestCase):
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
     def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                meter=False, meter_long=False, nohz=None, domains=False):
+                meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False):
         cycles = 30 if endurance else 3
         options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged,
-                       meter=meter, meter_long=meter_long, nohz=nohz, domains=domains)
+                       meter=meter, meter_long=meter_long, nohz=nohz, domains=domains, gpu_meter=gpu_meter)
         self.individual_wakes(1, **options)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
@@ -454,6 +459,8 @@ class FreezerRelay(unittest.TestCase):
                 action = "phosh-wifi-meter-long" if meter_long else "phosh-wifi-meter"
             if nohz is not None:
                 action = "phosh-wifi-domains" if domains else "phosh-wifi-ticks"
+            if gpu_meter:
+                action = "phosh-wifi-gpu-meter"
             expected["unplugged"] = True
             self.base.write("mode", mode or (b"unplugged-power\n" if power else b"unplugged\n"))
         self.assertEqual(self.cycle(action), expected)
@@ -643,17 +650,28 @@ class FreezerRelay(unittest.TestCase):
         self.get.assert_not_called()
 
     def test_domain_profile(self):
-        self.standby(callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"on", domains=True)
+        self.check_domain_profile(gpu_meter=False)
+
+    def test_gpu_meter_profile(self):
+        self.check_domain_profile(gpu_meter=True)
+
+    def check_domain_profile(self, *, gpu_meter):
+        self.standby(callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"on", domains=True,
+                     gpu_meter=gpu_meter)
         self.check_unplugged_result()
         (self.folder / "ready").write_bytes(b"unplugged\n")
-        for wrong in ("phosh-wifi-ticks", "phosh-wifi-meter-long"):
+        mode = "phosh-wifi-gpu-meter" if gpu_meter else "phosh-wifi-domains"
+        other = "phosh-wifi-domains" if gpu_meter else "phosh-wifi-gpu-meter"
+        for wrong in (other, "phosh-wifi-ticks", "phosh-wifi-meter-long"):
+            invoke = Mock()
             with self.subTest(action=wrong), self.assertRaises(ValueError):
-                self.cycle(wrong)
+                self.cycle(wrong, invoke)
+            invoke.assert_not_called()
         cmdline = self.root / "proc/cmdline"
         flags = cmdline.read_bytes()
         for bad in (b"", b"nohz=off", b"nohz=on nohz=off", b"nohz=on nohz=on", b"-- nohz=on", b'"nohz=on"'):
             cmdline.write_bytes(flags.replace(b"nohz=on", bad))
-            for action in ("phosh-wifi-domains", "standby-result"):
+            for action in (mode, "standby-result"):
                 with self.subTest(action=action, flags=bad), self.assertRaises(ValueError):
                     self.cycle(action)
         cmdline.write_bytes(flags)
@@ -671,8 +689,25 @@ class FreezerRelay(unittest.TestCase):
         image = self.root / "Image"
         good = image.read_bytes()
         for altered in (good + DOMAIN_MARKER, good.replace(DOMAIN_MARKER, b""), good.replace(TICK_MARKER, b""),
-                        good.replace(b",%02x\n", b"\n"), good.replace(b",%02x\n", b",%02x,%02x\n")):
+                        good.replace(b",%02x\n", b"\n"), good.replace(b",%02x\n", b",%02x,%02x\n"),
+                        good + GPU_METER_MARKER):
             image.write_bytes(altered)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        if gpu_meter:
+            for marker in (b"", GPU_METER_MARKER.replace(b"%u", b"%llu"),
+                           GPU_METER_MARKER.replace(b",%llu\n", b"\n")):
+                image.write_bytes(good.replace(GPU_METER_MARKER, marker))
+                with self.subTest(marker=marker), self.assertRaises(ValueError):
+                    self.cycle("standby-result")
+            image.write_bytes(good)
+            for invalid in (settings + GPU_METER_CONFIG, settings.replace(GPU_METER_CONFIG, b""),
+                            settings.replace(GPU_METER_CONFIG, b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=m\n")):
+                self.config.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    self.cycle("standby-result")
+            image.write_bytes(good.replace(DOMAIN_MARKER, b""))
+            self.config.write_bytes(settings.replace(DOMAIN_CONFIG, b""))
             with self.assertRaises(ValueError):
                 self.cycle("standby-result")
         # A complete domains signature without the underlying tick trial is invalid.
@@ -699,8 +734,8 @@ class FreezerRelay(unittest.TestCase):
             self.args.round = None
             action = "phosh-wifi-meter-long" if long else "phosh-wifi-meter"
             other = "phosh-wifi-meter" if long else "phosh-wifi-meter-long"
-            for wrong in (other, "phosh-wifi-ticks", "phosh-wifi-domains", "phosh-wifi-callbacks-unplugged",
-                          "phosh-wifi-callbacks-unplugged-power"):
+            for wrong in (other, "phosh-wifi-ticks", "phosh-wifi-domains", "phosh-wifi-gpu-meter",
+                          "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power"):
                 with self.subTest(wrong=wrong, long=long), self.assertRaises(ValueError):
                     self.cycle(wrong)
             with (self.root / "Image").open("ab") as image:

@@ -631,9 +631,25 @@ for cycle, masks in zip(tickless_good["cycles"], ([0, 1, 15, 128, 255], [255] * 
     line = "PM: shiba-dpm: domains=" + ",".join(f"{mask:02x}" for mask in masks)
     domains_run.insert(domains_run.index(CALLBACKS_REPORT, start), line)
     domains_good["cycles"].append(dict(cycle, dpm_domains=masks))
+gpu_profile = dict(wifi_gpu_meter=True, standby=meter_long_report)
+gpu_run = domains_run.copy()
+gpu_good = dict(domains_good, cycles=[])
+gpu_prefix = "PM: shiba-dpm: gpu_meter="
+for cycle, sums in zip(domains_good["cycles"], ((0, 0, 1), (2500, 5000, 7500), (2**41 - 1, 1, 260)),
+                       strict=True):
+    start = gpu_run.index(f"{CYCLE}{cycle['cycle']} begin")
+    line = gpu_prefix + "20000000,2500," + ",".join(map(str, sums))
+    gpu_run.insert(gpu_run.index(DPM, start), line)
+    g3d, l2, aoc = sums
+    stats = dict(elapsed_us=20000000, count=2500,
+                 g3d=dict(sum=g3d, average_mw=g3d * 14749200 / (2500 << 30)),
+                 g3d_l2=dict(sum=l2, average_mw=l2 * 7374600 / (2500 << 30)),
+                 aoc=dict(sum=aoc, average_mw=aoc * 7374600 / (2500 << 30)))
+    gpu_good["cycles"].append(dict(cycle, dpm_gpu_meter=stats))
 for run, profile, expected, option, opposite in (
         (tickless_run, tickless_profile, tickless_good, "nohz=on", "nohz=off"),
         (domains_run, domains_profile, domains_good, "nohz=on", "nohz=off"),
+        (gpu_run, gpu_profile, gpu_good, "nohz=on", "nohz=off"),
         (periodic_run, periodic_profile, periodic_good, "nohz=off", "nohz=on")):
     assert report(capture(run), **profile) == expected
     wrapped = [BANNER, meter_long[1] + " \\", "Kernel command line: " + option, *run[2:]]
@@ -677,6 +693,27 @@ for i, line in enumerate(domains_run):
     for bad in ("00,01,0f,80", "00,01,0f,80,ff,00", "0,01,0f,80,ff", "00,01,0F,80,ff",
                 "00,01,0f,80,100", "00,01,gg,80,ff", "00,01,0f,80,ff ", "00,01,0f, 80,ff"):
         reject(prefix + ["PM: shiba-dpm: domains=" + bad] + suffix, **domains_profile)
+reject(domains_run, **gpu_profile)
+reject(gpu_run, **domains_profile)
+reject(gpu_run, wifi_domains=True, **gpu_profile)
+gpu_rows = [(i, line) for i, line in enumerate(gpu_run) if line.startswith(gpu_prefix)]
+for n, (i, line) in enumerate(gpu_rows):
+    prefix, suffix = gpu_run[:i], gpu_run[i + 1:]
+    # A plausible 125 Hz count cannot rescue a window shorter than the three waits.
+    waits_us = 205075 + 204050 + 19200000 + n
+    reject(prefix + [gpu_prefix + f"{waits_us - 1},2451,0,0,1"] + suffix, **gpu_profile)
+    for wrong in ([], [line, line], [line, PRIVATE]):
+        reject(prefix + wrong + suffix, **gpu_profile)
+    reject(prefix[:-1] + [line, prefix[-1]] + suffix, **gpu_profile)
+    for bad in ("16999999,2125,0,0,1", "23000001,2875,0,0,1", "20000001,2375,0,0,1",
+                "19999999,2625,0,0,1", "20000000,0,0,0,1", "20000000,2500,1,1,0",
+                "20000000,2500,0,1", "20000000,2500,0,0,1,2", "20000000,02500,0,0,1",
+                "20000000,2500,00,0,1", "20000000,2500,0,-1,1", "20000000,2500,0,0,1 ",
+                f"20000000,2500,{2**41},0,1", f"20000000,2500,0,{2**41},1", f"20000000,2500,0,0,{2**41}"):
+        reject(prefix + [gpu_prefix + bad] + suffix, **gpu_profile)
+    for us, count in ((waits_us, 2451), (23000000, 2875), (20000000, 2375), (20000000, 2625)):
+        valid = prefix + [gpu_prefix + f"{us},{count},0,0,1"] + suffix
+        assert report(capture(valid), **gpu_profile)
 # Cycle 1 lasts exactly 19.2 s. Cycle 2 is one microsecond longer.
 # Check both sides of the limits without rounding away that difference.
 for counts in ([0] * 9, [4993] + [0] * 8, [4800] * 9, [4800] * 8 + [4801]):
@@ -1207,6 +1244,7 @@ with tempfile.TemporaryDirectory() as tmp:
     meter_long_args = ["--wifi-meter-long", "--standby-report", str(meter_long_path)]
     tickless_args = ["--wifi-tickless", *meter_long_args[1:]]
     domains_args = ["--wifi-domains", *meter_long_args[1:]]
+    gpu_args = ["--wifi-gpu-meter", *meter_long_args[1:]]
     periodic_args = ["--wifi-periodic", *meter_long_args[1:]]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
@@ -1244,6 +1282,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(domains_run), tickless_args, None),
             (capture(tickless_run), domains_args, None),
             (capture([s.replace("domains=", "domains=" + PRIVATE) for s in domains_run]), domains_args, None),
+            (capture(gpu_run), gpu_args, gpu_good),
+            (capture(gpu_run), ["--wifi-gpu-meter"], None),
+            (capture(gpu_run), [*gpu_args, "--wifi-domains"], None),
+            (capture(gpu_run), domains_args, None),
+            (capture(domains_run), gpu_args, None),
+            (capture([s.replace("gpu_meter=", "gpu_meter=" + PRIVATE) for s in gpu_run]), gpu_args, None),
             (capture(periodic_run), periodic_args, periodic_good),
             (capture(tickless_run), periodic_args, None),
             (capture(periodic_run), tickless_args, None),

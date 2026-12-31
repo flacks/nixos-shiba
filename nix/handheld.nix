@@ -452,6 +452,19 @@ rec {
       diff -u before-domains.enabled domains.enabled
     '';
   });
+  # The meter consumes all channel accumulations. Keep it USB trial only.
+  stablePhoshWifiGpuMeterKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-gpu-meter";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > before-gpu-meter.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-gpu-meter.patch}
+      bash scripts/config --enable SHIBA_PHOSH_GPU_METER_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y > gpu-meter.enabled
+      diff -u before-gpu-meter.enabled gpu-meter.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

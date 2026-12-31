@@ -2911,6 +2911,49 @@ Wi-Fi sent and received 405.5/406.3 Mbit/s after wake three and
 accumulated between the checks. The counters held steady during
 both transfers.
 
+#### Power on the GPU core and L2 rails
+
+For a temporary USB boot, use `stablePhoshWifiGpuMeterKernel` with the
+[domain procedure](#power-domain-status-around-the-idle-wait). Use
+`--phosh-wifi-gpu-meter` for the image test and packer, `--defer-wifi`
+when packing, `phosh-wifi-gpu-meter` for the worker and
+`--wifi-gpu-meter` for replay. Run `python3 -IB tests/phosh-gpu-meter.py`
+with the patched Linux tree as its argument to exercise the driver
+against a simulated meter, including transfer and PM failures.
+
+This profile temporarily enables the S2MPG15 power meter. The driver
+requires the idle meter, 125 Hz internal sampling, power accumulation
+and the original sensor routing. It changes only the meter enable bit
+and the self-clearing latch request. A latch consumes the accumulation
+on **every** channel. Keep other meter clients off this boot.
+The driver leaves sensor routing, regulator settings and GPU state
+alone. It verifies the original settings after each cycle and blocks
+another measurement if it cannot verify the restore.
+
+With tasks frozen, Linux enables the meter, allows 64 ms for startup
+and discards the initial accumulation. The second latch follows device
+completion, after storage queues reopen. Both ACPM exchanges occur
+outside the device PM callbacks. The interval includes preparation,
+the two short controls, the long idle wait and resume. The driver
+checks the duration (17–23 seconds), sample count (125 Hz within 5%)
+and a positive AoC reading before accepting the GPU sums. Both the
+phone and the replay tool reject a meter interval shorter than the
+combined durations of the three waits.
+
+| Channel | Supply | Replay field | Power scale in IQ30 mW |
+| ---: | --- | --- | ---: |
+| 1 | BUCK2S | `g3d` | 14749200 |
+| 4 | BUCK8S | `g3d_l2` | 7374600 |
+| 5 | BUCK9S | `aoc` | 7374600 |
+
+Each cycle's `dpm_gpu_meter` object gives `elapsed_us`, `count`, and the
+41-bit `sum` and `average_mw` for each rail. Replay multiplies the sum
+by the factory driver's scale and divides by `count × 2³⁰`. Only the
+first two rows contribute to the measured GPU subtotal. The global
+and memory supplies are outside this measurement. Any comparison
+with whole-phone battery power must also account for the different
+sampling intervals and regulator losses.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where
