@@ -44,7 +44,7 @@ enum scenario { NORMAL, BOUNDS, EARLY, LATE, LATE_TASK, FALLBACK, EXTERNAL,
                 PENDING_EXIT, IRQ_EXIT, KEY, KEY_EARLY, KEY_LATE, KEY_NO_ENTRY, KEY_TIMEOUT,
                 KEY_SHORT_TIMER, KEY_LONG_TIMER, KEY_TIMER_MIN, KEY_TIMER_MAX, KEY_LAST,
                 KEY_RACE, KEY_WRONG, KEY_OTHER };
-enum { WAIT_US = EXPECTED_WAIT_MS * 1000 };
+enum { WAIT_US = EXPECTED_WAIT_MS * 1000, LIMIT_US = WAIT_US + EXPECTED_MARGIN_MS * 1000 };
 static enum scenario test;
 enum s2idle_states { S2IDLE_STATE_NONE, S2IDLE_STATE_ENTER, S2IDLE_STATE_WAKE };
 static enum s2idle_states s2idle_state;
@@ -226,9 +226,9 @@ static void s2idle_wait(void)
         waits++;
         if (test >= KEY_TIMEOUT && test <= KEY_TIMER_MAX) {
             fire(primary, test == KEY_SHORT_TIMER ? WAIT_US - 1 :
-                          test == KEY_LONG_TIMER ? WAIT_US + 500000 :
+                          test == KEY_LONG_TIMER ? LIMIT_US :
                           test == KEY_TIMER_MIN ? WAIT_US :
-                          test == KEY_TIMER_MAX ? WAIT_US + 499999 : WAIT_US + 1000);
+                          test == KEY_TIMER_MAX ? LIMIT_US - 1 : WAIT_US + 1000);
         } else {
             elapsed_us = test == KEY_EARLY ? 249999 : test == KEY_LATE ? WAIT_US :
                          test == KEY_LAST ? WAIT_US - 1 : 250000;
@@ -380,9 +380,13 @@ def main():
         source = extract(args.kernel, args.power_wake)
         (work / "loop.h").write_text(source)
         binary = work / "model"
-        modes = [["-DEXPECTED_WAIT_MS=7000"]]
+        modes = [["-DEXPECTED_WAIT_MS=7000", "-DEXPECTED_MARGIN_MS=500"]]
         if args.power_wake and "CONFIG_SHIBA_PHOSH_METER_TEST" in source:
-            modes.append(["-DCONFIG_SHIBA_PHOSH_METER_TEST", "-DEXPECTED_WAIT_MS=10000"])
+            meter = "-DCONFIG_SHIBA_PHOSH_METER_TEST"
+            modes.append([meter, "-DEXPECTED_WAIT_MS=10000", "-DEXPECTED_MARGIN_MS=500"])
+            if "CONFIG_SHIBA_PHOSH_METER_LONG_TEST" in source:
+                modes.append([meter, "-DCONFIG_SHIBA_PHOSH_METER_LONG_TEST",
+                              "-DEXPECTED_WAIT_MS=18000", "-DEXPECTED_MARGIN_MS=2500"])
         for mode in modes:
             subprocess.run([*cc, *flags, *mode, "-I", work, "-x", "c", "-", "-o", binary],
                            input=MODEL, text=True, check=True)

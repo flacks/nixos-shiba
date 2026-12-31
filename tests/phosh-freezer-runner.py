@@ -37,6 +37,7 @@ METER_RESUME = "shiba-meter: phase=resume current_ua=0 avg_ua=-77777 voltage_uv=
 METER_TAIL = "shiba-meter: phase=tail current_ua=120000 avg_ua=1000 voltage_uv=3980000 elapsed_us=781\n"
 METER_TIMER = METER_BEFORE + WIFI_TIMER
 METER_REPORT = WIFI_REPORT + METER_RESUME + METER_TAIL
+PRE_THAW = "s3c2410-wdt 10060000.watchdog_cl0: shiba-cl0: pre-thaw left=37\n"
 
 # Keep the runner's control flow and EXIT trap. Only map its filesystem roots
 # and simulated uid. The child inherits no shell functions or host PATH.
@@ -332,12 +333,12 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def prior_wakes(number, power, mode, callbacks=False, meter=False):
+def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=False):
     """Model completed earlier invocations on the same boot, each followed by a restart."""
     log = []
     for n in range(1, number):
         key = power and n == 1 or mode == "prior-second-key" and n == 2
-        elapsed = 3500000 if key else (10100000 if meter else 7010000)
+        elapsed = 3500000 if key else (19100000 if meter_long else 10100000 if meter else 7010000)
         log.extend([
             f"shiba-wlan-host 13120000.pcie: phosh idle cycle={n} begin",
             f"PM: shiba-dpm: power_irq=34 entered=1 fallback={int(not key)} returned_us={elapsed} masked=13",
@@ -359,6 +360,8 @@ def prior_wakes(number, power, mode, callbacks=False, meter=False):
         log[1] = log[1].replace("fallback=0", "fallback=2")
     if callbacks:
         timer, report = (METER_TIMER, METER_REPORT) if meter else (WIFI_TIMER, WIFI_REPORT)
+        if meter_long:
+            report += PRE_THAW
         return "".join(timer + WIFI_IDLE + line + "\n" + report
                        if line.startswith("PM: shiba-dpm: power_irq=") else line + "\n" for line in log)
     return "".join(line + "\n" for line in log)
@@ -368,11 +371,12 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
          callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
          observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, meter=False, wait_us=None,
-         override=None):
+         override=None, meter_long=False):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power_wake = power_wake or idle_cycles
+    meter = meter or meter_long
     unplugged = unplugged or meter
     callbacks = callbacks or callbacks_idle or meter
     idle_loop = idle_loop or power_wake or callbacks_idle
@@ -544,6 +548,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_unplugged=0" if mode == "wrong-unplugged-tag" else " shiba.phosh_wifi_unplugged=1"
     if mode == "duplicate-unplugged-tag":
         cmd += " shiba.phosh_wifi_unplugged=1"
+    if meter_long:
+        config.append("SHIBA_PHOSH_METER_LONG_TEST")
     for name in METER_CONFIG:
         if meter and mode != "missing-" + name:
             config.append(name)
@@ -587,6 +593,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         if wifi_cycle:
             files["timer"] = METER_TIMER if meter else WIFI_TIMER
             files["reports"] = METER_REPORT if meter else WIFI_REPORT
+            if meter_long:
+                files["reports"] += PRE_THAW
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -666,7 +674,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["proc/interrupts"] = f"{irq}: 3 0 0 0 0 0 0 0 4 gpio-keys: KEY_POWER\n"
             files.setdefault("kernel-log", "PM: unrelated message\n")
             if wifi_cycle:
-                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks, meter)
+                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks, meter, meter_long)
             if mode == "stale-report":
                 files["kernel-log"] += "PM: shiba-dpm: power_irq=34 entered=1 fallback=0 returned_us=3500000 masked=13\n"
         if mode == "stale-msi":
@@ -719,6 +727,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             args[0] = "--wifi-callbacks-unplugged" if callbacks else "--wifi-unplugged"
             if (meter and mode != "combined-on-meter") or mode == "meter-on-combined":
                 args[0] = "--wifi-meter"
+                if meter_long and mode != "short-on-long" or mode == "long-on-short":
+                    args[0] += "-long"
             if wifi_resume_power or mode == "unplugged-power":
                 args[0] += "-power"
             if mode == "plain-on-combined":
@@ -757,7 +767,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         args.append("--observe-reload")
     cycles = [str(wifi_cycle)] if wifi_cycle else ["1", "2", "3"]
     if wait_us is None:
-        wait_us = 10100000 if meter else 7010000
+        wait_us = 19100000 if meter_long else 10100000 if meter else 7010000
     proc = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-s", "--", *args], cwd=root,
                           env={"PATH": str(tools), "MODEL_UID": "0", "MODE": mode,
                                "MODEL_LEFT": str(remaining), "MODEL_AFTER": str(after),
@@ -767,6 +777,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
                           input=STUBS + SCRIPT, capture_output=True, text=True, timeout=5)
     assert proc.returncode == {"failure": 73, "second-error": 73, "pcie-start": 73,
                                "pcie-stop": 73, "final-mkdir": 73, "success": 0}.get(mode, 1), (mode, proc)
+    if meter_long:
+        after = 37  # The last count before thaw, even when PID 1 already reloaded.
     immediate = (observe_reload and isinstance(remaining, int) and isinstance(after, int)
                  and (remaining > after or remaining >= 42))
     report = f"Watchdog seconds before={59 if power_wake else 57} after={after} "
@@ -1088,6 +1100,27 @@ for callbacks, key, meter in ((False, False, False), (True, False, False), (True
 # The metered image and the seven-second control share boot flags. Check
 # profile selection, the full history and the fresh records before handoff.
 meter_profile = dict(meter=True, observe_reload=True)
+long_profile = dict(meter_long=True, observe_reload=True)
+for n, post, left in ((1, 60, 59), (2, 37, 36), (3, 36, 55)):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("success", Path(tmp), wifi_cycle=n, after=post, remaining=left, **long_profile)
+for wait in (10100000, 17999999, 18000000, 20499999, 20500000):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("success" if 18000000 <= wait < 20500000 else "first-invalid-time",
+             Path(tmp), wifi_cycle=1, wait_us=wait, **long_profile)
+for wrong in ("", PRE_THAW * 2, PRE_THAW.replace("37", "30"), PRE_THAW.replace("37", "42"),
+              PRE_THAW.replace("37", "037"), PRE_THAW.replace("cl0:", "cl1:")):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": METER_REPORT + wrong}, **long_profile)
+with tempfile.TemporaryDirectory() as tmp:
+    test("short-on-long", Path(tmp), wifi_cycle=1, **long_profile)
+with tempfile.TemporaryDirectory() as tmp:
+    test("long-on-short", Path(tmp), wifi_cycle=1, **meter_profile)
+with tempfile.TemporaryDirectory() as tmp:
+    test("first-invalid-after", Path(tmp), wifi_cycle=1, after=30, **long_profile)
+with tempfile.TemporaryDirectory() as tmp:
+    stale = prior_wakes(3, False, "", True, True, True).replace(PRE_THAW, "", 1)
+    test("bad-history", Path(tmp), wifi_cycle=3, override={"kernel-log": stale}, **long_profile)
 for name in METER_CONFIG:
     for issue in ("missing-", "duplicate-", "module-"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1210,4 +1243,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified 25 profiles, noirq callbacks, meter readings, wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified 26 profiles, noirq callbacks, meter readings, wake order, PCIe cleanup and private Wi-Fi handoff.")

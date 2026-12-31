@@ -411,6 +411,18 @@ rec {
       cmp unmetered.enabled meter.enabled
     '';
   });
+  stablePhoshWifiMeterLongKernel = stablePhoshWifiMeterKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-meter-long";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > short-meter.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-meter-long.patch}
+      bash scripts/config --enable SHIBA_PHOSH_METER_LONG_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y > long-meter.enabled
+      cmp short-meter.enabled long-meter.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

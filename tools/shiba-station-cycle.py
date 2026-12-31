@@ -108,13 +108,15 @@ CALLBACKS_POWER = "phosh-wifi-callbacks-power"
 CALLBACKS_UNPLUGGED = "phosh-wifi-callbacks-unplugged"
 UNPLUGGED_POWER = "phosh-wifi-callbacks-unplugged-power"
 METER = "phosh-wifi-meter"
-UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, METER)
+METER_LONG = "phosh-wifi-meter-long"
+UNPLUGGED_MODES = (UNPLUGGED, CALLBACKS_UNPLUGGED, UNPLUGGED_POWER, METER, METER_LONG)
 FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER, UNPLUGGED_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
             CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power",
             CALLBACKS_UNPLUGGED: "--wifi-callbacks-unplugged",
-            UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power", METER: "--wifi-meter"}
+            UNPLUGGED_POWER: "--wifi-callbacks-unplugged-power", METER: "--wifi-meter",
+            METER_LONG: "--wifi-meter-long"}
 STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, *UNPLUGGED_MODES, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
@@ -195,12 +197,16 @@ def thaw_timestamp(report, label=b"Thaw"):
     return milliseconds(line.removeprefix(marker + b"="))
 
 
-def handoff(report):
+def handoff(report, *, pre_thaw=False):
     line, = (line for line in report.split(b"\n") if b"Watchdog seconds" in line)
     match = re.fullmatch(rb"Watchdog seconds before=([0-9]{2}) after=([0-9]{2}) handoff=([0-9]{2})", line)
     require(match)
     before, after, left = map(int, match.groups())
     require(57 <= before <= 60 and 30 < after < before)
+    if pre_thaw:
+        # This sample was taken before PID 1 could reload the watchdog.
+        # Wait for that reload before starting the radio.
+        require(after <= 41 and left > after and left >= 35)
     require(left <= 60 and (left > after or left >= EARLY_START_SECONDS))
     # The after sample stays the reference across the handoff. A tick up
     # relative to a later, lower sample would be a weaker test.
@@ -262,7 +268,7 @@ def phosh_freeze(station, script, mode, number, detached):
         labels = (b"Thaw", b"Verified", b"Handoff") if detached else (b"Thaw",)
         stamps = [thaw_timestamp(result.stdout, label) for label in labels]
         require(stamps == sorted(stamps))
-        return stamps, handoff(result.stdout) if detached else None
+        return stamps, handoff(result.stdout, pre_thaw=mode == METER_LONG) if detached else None
     return [], None
 
 
@@ -692,7 +698,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
                                  stage=stage if unplugged else None))
         stage("network", number)
         current = check_network(station, number + 1, phosh)
-        if mode == METER:
+        if mode in (METER, METER_LONG):
             network.append(network_sample())
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
@@ -701,7 +707,7 @@ def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
             stage("after-round", number)
             check_unplugged(usb_snapshot(), irq, baseline)
     stage("publish", count)
-    if mode == METER:
+    if mode in (METER, METER_LONG):
         record(folder / "network.json", network)
     publish(result, b"".join(reports))
     stage("complete", count)

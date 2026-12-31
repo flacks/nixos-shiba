@@ -2725,6 +2725,64 @@ and 408.2/401.8 Mbit/s after a forced reconnect. The transmit drop
 counter rose by one between checks. Neither transfer increased any
 error or drop counter. USB and storage remained powered throughout.
 
+#### Checking the watchdog before thaw
+
+The longer test requests 18 seconds in the idle loop. At 250 Hz the
+timer wheel can round this wait up by 2.048 seconds. The kernel and
+runner accept a timer wake from 18 seconds to just under 20.5 seconds.
+Both 200 ms controls and the three-second UFS observation still run.
+
+PID 1 can refresh the 60-second CL0 watchdog before the shell gets its
+first reading after thaw. To keep an uninterrupted measurement, the
+kernel reads CL0 once after checking the frozen UFS counters and before
+restarting tasks. It requires at least 56 seconds left at device
+suspend, at least 34 at device resume and 31–41 at the last frozen
+read. The kernel leaves the watchdog timeout and feeding policy alone.
+The worker checks the live count again and waits for a fresh PID 1
+reload before it starts the radio. Replay checks the raw counter and
+timestamps on both sides of the reload.
+
+Use a fresh `stablePhoshWifiMeterLongKernel` USB boot. Follow the
+[ten-second procedure](#current-samples-around-a-ten-second-idle-wait)
+with `--phosh-wifi-meter-long` for both image commands. Keep
+`--defer-wifi`, a separate capture path and the same five-minute
+unplugged window. Use the following commands for the worker launch
+and the final replay respectively.
+
+```bash
+resume_station phosh-wifi-meter-long --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+
+# After reattaching USB, collecting results and stopping radio 4
+python3 -IB tests/phosh-freezer.py --wifi-meter-long \
+  --standby-report "$capture.standby.json" "$capture.dmesg" > "$capture.json"
+```
+
+The December 31 test stayed unplugged for 409 seconds. In all three
+rounds PID 1 refreshed CL0 before the first userspace sample, which
+read 59 seconds each time. The raw counter tracked the elapsed time
+from the last sample before freezing through the final frozen read.
+The worker saw 58 seconds remaining before each Wi-Fi start.
+
+| Cycle | Idle wait | Watchdog observation | Left before thaw | On resume | Three seconds later | After network checks | Thaw to IPv4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 19.404 s | 23.233 s | 36 s | 478.8 mA | 428.4 mA | 635.9 mA | 16.40 s |
+| 2 | 19.748 s | 23.557 s | 36 s | 433.8 mA | 431.3 mA | 614.7 mA | 16.32 s |
+| 3 | 18.156 s | 21.977 s | 37 s | 444.1 mA | 431.3 mA | 652.8 mA | 16.42 s |
+
+These discharge samples use the same gauge and timing as the short
+test. The three-second readings fell within the earlier 427–453 mA
+range. The gauge still cannot resolve small differences in mean idle
+current over one wait. At 18 seconds a 1 mAh step represents 200 mA.
+
+Each round restored 430 noirq entries and 13 interrupts. UFS saw
+zero commands while frozen. The same locked Phosh session and
+keyboard survived. After USB returned on the same boot, the Pixel
+sent and received 380.9/442.1 Mbit/s, then 352.0/414.3 Mbit/s after
+a forced Wi-Fi reconnect. The transmit drop counter increased by
+one between the checks. Neither transfer increased the error or
+drop counters. A final direct storage write and readback passed.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

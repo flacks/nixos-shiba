@@ -23,13 +23,15 @@ wifi_cycle=
 wifi_endurance=0
 wifi_unplugged=0
 meter=0
+meter_long=0
 observe_reload=0
 power_irq=
 if (($#)); then
     if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ||
-          $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter ]]; then
+          $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter || $1 == --wifi-meter-long ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
-        if [[ $1 == --wifi-meter ]]; then meter=1; callbacks=1; fi
+        if [[ $1 == --wifi-meter-long ]]; then meter_long=1; fi
+        if [[ $1 == --wifi-meter* ]]; then meter=1; callbacks=1; fi
         wifi_cycle=$2
         wifi_unplugged=1
         observe_reload=1
@@ -59,7 +61,7 @@ if (($#)); then
         --thaw-pcie) thaw_pcie=1 ;&
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
         --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
-        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter)
+        --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -81,6 +83,11 @@ first_cycle=${wifi_cycle:-1}
 [[ $(tr ' ' '\n' </proc/cmdline | grep '^shiba\.storage_follow=') == shiba.storage_follow=7 ]]
 grep -Fw 'systemd.mask=shiba-wifi-boot.service' /proc/cmdline >/dev/null
 config=$(zcat /proc/config.gz)
+if ((meter_long)); then
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y ]]
+elif grep -q '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config"; then
+    exit 1
+fi
 if ((meter)); then
     for setting in SHIBA_PHOSH_METER_TEST SHIBA_MAX77759_AUTO SHIBA_MAX77759_GAUGE BATTERY_MAX17042; do
         [[ $(grep "^CONFIG_$setting=" <<<"$config") == "CONFIG_$setting=y" ]]
@@ -384,7 +391,8 @@ callback_report() {
     # The current cycle stops just before the worker is allowed to restart it.
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
         -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
-        -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" '
+        -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" \
+        -v extended="$meter_long" -v countdown="${2:-0}" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -401,7 +409,12 @@ callback_report() {
             split($3, cur, "="); split($4, avg, "="); split($5, v, "="); split($6, dt, "=")
             if (cur[2]<-10000000 || cur[2]>10000000 || avg[2]<-10000000 || avg[2]>10000000 ||
                 v[2]<3000000 || v[2]>4600000 || dt[2]>100000) bad=1
-            step=step=="before" ? "timer" : step=="resume" ? "tail" : completed<=prior ? "restart" : "done"
+            step=step=="before" ? "timer" : step=="resume" ? "tail" : extended ? "cl0" : completed<=prior ? "restart" : "done"
+        }
+        /shiba-cl0: pre-thaw/ {
+            if (step!="cl0" || $0 !~ /^s3c2410-wdt 10060000\.watchdog_cl0: shiba-cl0: pre-thaw left=(3[1-9]|4[01])$/) bad=1
+            split($5, pre, "=")
+            step=completed<=prior ? "restart" : "done"
         }
         /shiba-dpm: timer_ms=/ {
             split($4, f, "="); split($5, t, "="); split($6, irq, "=")
@@ -420,8 +433,9 @@ callback_report() {
             split($6, t, "=")
             # On battery the mode specifies the first wake even in rounds 2/3.
             timer = completed || (prior && !unplugged ? $5=="fallback=1" : !key)
-            wait_us = meter ? 10000000 : 7000000
-            if (step!="power" || !in_window(timer ? wait_us : 250000, t[2], timer ? wait_us+500000 : wait_us) ||
+            wait_us = extended ? 18000000 : meter ? 10000000 : 7000000
+            margin = extended ? 2500000 : 500000
+            if (step!="power" || !in_window(timer ? wait_us : 250000, t[2], timer ? wait_us+margin : wait_us) ||
                 $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step="callbacks"
         }
@@ -444,7 +458,10 @@ callback_report() {
             if (step!="restart" || $0!="shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw") bad=1
             step="begin"
         }
-        END {exit bad || completed!=expected || step!=(expected==prior ? initial : "done")}'
+        END {
+            if (bad || completed!=expected || step!=(expected==prior ? initial : "done")) exit 1
+            if (countdown) print pre[2]
+        }'
 }
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb
@@ -610,9 +627,8 @@ run_cycle() {
     # Leave the watchdog under PID 1's control, including during the test.
     if ((power_wake)); then
         light_lock
-        # A full timeout and the UFS observation use about 14 seconds.
-        # Catch a new reload so the next feed cannot obscure the last
-        # countdown sample during thaw. Reject a stale high reading.
+        # Catch a fresh PID 1 reload before spending the timer and UFS
+        # observation budgets. Reject a stale high reading.
         watchdog_read previous
         for ((i=0; i<360; i++)); do
             sleep 0.1
@@ -680,6 +696,12 @@ run_cycle() {
     printf '20000\n' >"$limit"
     [[ $(<"$limit") == 20000 ]]
     restore=0
+    if ((meter_long)); then
+        # PID 1 may have reloaded CL0 before the first userspace read.
+        # Check that read, then use the last frozen count for handoff.
+        ((after > 30))
+        after=$(callback_report "$cycle" 1)
+    fi
     ((after > 30 && after < before))
     if ((power_wake)); then
         power_key
@@ -689,7 +711,7 @@ run_cycle() {
     if ((devpm)); then
         devpm_link
     fi
-    if ((callbacks)); then callback_report "$cycle"; fi
+    if ((callbacks && !meter_long)); then callback_report "$cycle"; fi
     if ((scsi)); then
         scsi_inventory
     fi

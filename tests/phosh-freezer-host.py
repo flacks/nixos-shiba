@@ -75,17 +75,29 @@ def prepare(kernel, work, prepared):
         + section("static int shiba_host_start(", "static DEVICE_ATTR_WO(link);"))
     (work / "freezer.h").write_text(
         section("static DEVICE_ATTR_ADMIN_RO(chip_id);", "ATTRIBUTE_GROUPS(shiba_host);"))
+    unplugged = "config SHIBA_PHOSH_WIFI_UNPLUGGED_TEST\n" in kconfig
     meter = "config SHIBA_PHOSH_METER_TEST\n" in kconfig
     if meter:
+        assert unplugged
         assert "depends on SHIBA_PHOSH_WIFI_UNPLUGGED_TEST && SHIBA_PHOSH_CALLBACKS_TEST" in kconfig
         assert "depends on SHIBA_MAX77759_AUTO" in kconfig
-    return bool(endurance), "config SHIBA_PHOSH_WIFI_UNPLUGGED_TEST\n" in kconfig, meter
+    long_meter = "config SHIBA_PHOSH_METER_LONG_TEST\n" in kconfig
+    if long_meter:
+        assert meter and re.search(r"^config SHIBA_PHOSH_METER_LONG_TEST\n[^\n]*\n\s*"
+                                   r"depends on SHIBA_PHOSH_METER_TEST && SHIBA_WDT_DIAGNOSTICS$", kconfig, re.M)
+        watchdog = ((prepared or kernel) / "drivers/watchdog/s3c2410_wdt.c").read_text()
+        sleep = re.search(r"^static int s3c2410wdt_zuma_sleep\(.*?^\}", watchdog, re.M | re.S)
+        before = re.search(r"^int shiba_cl0_before_thaw\(void\)\n\{.*?^\}", watchdog, re.M | re.S)
+        assert sleep and before
+        (work / "cl0.h").write_text(sleep[0] + "\n#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST\n"
+                                    + before[0] + "\n#endif\n")
+    return bool(endurance), unplugged, meter, long_meter
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path, help="Linux source tree with the Phosh freezer trial")
-    parser.add_argument("--prepared", type=Path, help="Use the Nix-prepared Kconfig and WLAN host header")
+    parser.add_argument("--prepared", type=Path, help="Use the Nix-prepared Kconfig, WLAN host and watchdog")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
@@ -93,7 +105,7 @@ def main():
              "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        has_endurance, has_unplugged, has_meter = prepare(args.kernel, work, args.prepared)
+        has_endurance, has_unplugged, has_meter, has_long = prepare(args.kernel, work, args.prepared)
         if not has_endurance:
             # The short Nix patch stack uses a literal three-round limit.
             flags.append("-DSHIBA_PHOSH_IDLE_CYCLES=3U")
@@ -112,8 +124,16 @@ def main():
             variants.append(wifi_cycles + ["-DCONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=1"])
         if has_unplugged:
             variants.append(wifi_cycles + callbacks + ["-DCONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=1"])
-            if has_meter:
-                variants.append(variants[-1] + ["-DCONFIG_SHIBA_PHOSH_METER_TEST=1"])
+        if has_meter:
+            variants.append(variants[-1] + ["-DCONFIG_SHIBA_PHOSH_METER_TEST=1"])
+        if has_long:
+            variants.append(variants[-1] + ["-DCONFIG_SHIBA_PHOSH_METER_LONG_TEST=1"])
+            # Check the extended resume window and the original floor on the same driver.
+            for variant in variants[-2:]:
+                binary = work / "cl0"
+                subprocess.run([*cc, *flags, *variant, "-DCONFIG_SHIBA_PHOSH_DEVPM_TEST=1",
+                                "-I", work, MODEL.with_name("phosh-cl0-model.c"), "-o", binary], check=True)
+                subprocess.run([binary], check=True, timeout=15)
         for variant in variants:
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)

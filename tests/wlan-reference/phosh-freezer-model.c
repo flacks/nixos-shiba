@@ -176,7 +176,11 @@ static unsigned int step, markers;
 #endif
 static enum failure {
 	REBOOTING, USERS_BUSY, THREADS_BUSY, BAD_TIMEOUT, USERS_FAIL,
-	THREADS_FAIL, STORAGE_FAIL, PMU_ERROR, PMU_CHANGED, DOMAIN_ADDED, HOST_STARTED,
+	THREADS_FAIL, STORAGE_FAIL,
+#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
+	CL0_FAIL,
+#endif
+	PMU_ERROR, PMU_CHANGED, DOMAIN_ADDED, HOST_STARTED,
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
 	STOP_CHANGED,
 #endif
@@ -319,10 +323,24 @@ static int shiba_ufs_check_freeze(void)
 	return fault == STORAGE_FAIL ? -EBUSY : 0;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
+static unsigned int pre_thaw;
+static int shiba_cl0_before_thaw(void)
+{
+	check_freezing();
+	assert(pm_freezing && pm_nosig_freezing && storage == 1 && !thaws);
+	assert(fault != STORAGE_FAIL && !pre_thaw++);
+	return fault == CL0_FAIL ? -ETIME : 0;
+}
+#endif
+
 static void thaw_processes(void)
 {
 	check_freezing();
 	assert(pm_freezing && pm_nosig_freezing == (fault != THREADS_FAIL) && !thaws++);
+#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
+	assert(pre_thaw == (fault > STORAGE_FAIL));
+#endif
 	pm_freezing = pm_nosig_freezing = false;
 	/* Change the hardware while the host mutex is dropped. */
 	pmu_error = fault == PMU_ERROR ? -EAGAIN : 0;
@@ -504,6 +522,11 @@ static void attempt(enum failure scenario)
 	radio_blocked();
 	int expected = fault == OK ? (int)strlen(REQUEST) : fault >= PMU_ERROR ? -EIO :
 		fault == USERS_FAIL ? -EAGAIN : fault == THREADS_FAIL ? -ETIMEDOUT : -EBUSY;
+#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
+	pre_thaw = 0;
+	if (fault == CL0_FAIL)
+		expected = -ETIME;
+#endif
 	assert(SUBMIT(REQUEST) == expected);
 	assert(h.freeze_attempted == !(fault == OK && ANOTHER));
 	assert(!h.lock.held && !system_transition_mutex.held);

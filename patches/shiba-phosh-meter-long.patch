@@ -1,0 +1,96 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -2806 +2806,2 @@
+-	if (elapsed > msecs_to_jiffies(SHIBA_PHOSH_POWER_WAIT_MS + 500))
++	if (elapsed > msecs_to_jiffies(SHIBA_PHOSH_POWER_WAIT_MS +
++				       SHIBA_PHOSH_POWER_MARGIN_MS))
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -539,0 +540,8 @@
++config SHIBA_PHOSH_METER_LONG_TEST
++	bool "Check CL0 before thaw after an 18-second Shiba idle interval"
++	depends on SHIBA_PHOSH_METER_TEST && SHIBA_WDT_DIAGNOSTICS
++	help
++	  Extend the unplugged meter trial only. Check the live countdown
++	  after the last gauge read while PID 1 is still frozen. Leave
++	  the watchdog running with its existing owner and timeout.
++
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -992,0 +993,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
++		if (!ret)
++			ret = shiba_cl0_before_thaw();
++#endif
+--- a/drivers/watchdog/s3c2410_wdt.c
++++ b/drivers/watchdog/s3c2410_wdt.c
+@@ -34,0 +35,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
++#include <linux/freezer.h>
++#include <linux/soc/samsung/shiba-noirq.h>
++#include <linux/suspend.h>
++#endif
+@@ -1165,0 +1171,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
++	if (resume)
++		return left >= 34 && left <= 60 ? 0 : -ETIME;
++#endif
+@@ -1228,0 +1238,40 @@
++
++#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
++/* Read once after the UFS observation, before PID 1 can reload CL0. */
++int shiba_cl0_before_thaw(void)
++{
++	struct s3c2410_wdt *wdt;
++	struct watchdog_device *wdd;
++	struct device *dev;
++	unsigned int left;
++	int ret = -EBUSY;
++
++	lockdep_assert_held(&system_transition_mutex);
++	if (!pm_freezing || !pm_nosig_freezing)
++		return -EBUSY;
++
++	dev = bus_find_device_by_name(&platform_bus_type, NULL,
++				      "10060000.watchdog_cl0");
++	if (!dev)
++		return -ENODEV;
++	if (!device_trylock(dev))
++		goto put;
++	if (dev->driver != &s3c2410wdt_driver.driver)
++		goto unlock;
++	wdt = dev_get_drvdata(dev);
++	if (!wdt || wdt->drv_data != &drv_data_zuma_cl0)
++		goto unlock;
++	wdd = &wdt->wdt_device;
++	if (!watchdog_active(wdd) || !watchdog_hw_running(wdd) ||
++	    wdd->timeout != 60)
++		goto unlock;
++	left = s3c2410wdt_zuma_timeleft(wdd);
++	dev_info(dev, "shiba-cl0: pre-thaw left=%u\n", left);
++	ret = left >= 31 && left <= 41 ? 0 : -ETIME;
++unlock:
++	device_unlock(dev);
++put:
++	put_device(dev);
++	return ret;
++}
++#endif
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -24,0 +25,7 @@
++#ifdef CONFIG_SHIBA_PHOSH_METER_LONG_TEST
++int shiba_cl0_before_thaw(void);
++/* The 18 s timer can round up by 512 ticks at 250 Hz. */
++#define SHIBA_PHOSH_POWER_WAIT_MS 18000
++#define SHIBA_PHOSH_POWER_MARGIN_MS 2500
++#else
++#define SHIBA_PHOSH_POWER_MARGIN_MS 500
+@@ -28,0 +36 @@
++#endif
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -293 +293,2 @@
+-	    end - start >= (SHIBA_PHOSH_POWER_WAIT_MS + 500) * NSEC_PER_MSEC ||
++	    end - start >= (SHIBA_PHOSH_POWER_WAIT_MS +
++			    SHIBA_PHOSH_POWER_MARGIN_MS) * NSEC_PER_MSEC ||

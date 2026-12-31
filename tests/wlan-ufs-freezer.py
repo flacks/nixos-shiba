@@ -160,8 +160,8 @@ def prepare_dpm(kernel, work, devpm, late=False, noirq=False, timer=False, idle=
         start = api.index("struct shiba_idle_report {")
         declarations.insert(0, api[start:api.index("};", start) + 2])
         if power and "SHIBA_PHOSH_POWER_WAIT_MS" in api:
-            start = api.index("#ifdef CONFIG_SHIBA_PHOSH_METER_TEST")
-            declarations.append(api[start:api.index("\n#endif", start) + len("\n#endif")])
+            limits = api.split("#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST\n", 1)[1]
+            declarations.append(limits.split("#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST", 1)[0])
     if devpm:
         pm = (kernel / "include/linux/pm.h").read_text()
         start = pm.index("enum shiba_dpm_path {")

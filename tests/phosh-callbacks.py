@@ -295,7 +295,8 @@ static int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *repo
     assert(shiba_dpm_wait_ready() && waits == 1 && !power_waits);
     power_waits++;
     report->fallback = scenario != KEY_WAKE;
-    jiffies += scenario == KEY_WAKE ? 3500 : EXPECTED_WAIT_MS + (scenario == OVERRUN ? 501 : 100);
+    /* A valid return just below the wall-clock limit can span the last tick. */
+    jiffies += scenario == KEY_WAKE ? 3500 : EXPECTED_WAIT_MS + EXPECTED_MARGIN_MS + (scenario == OVERRUN);
     return scenario == POWER_ERROR ? -EIO : 0;
 }
 static bool shiba_phosh_power_requested(void)
@@ -347,7 +348,7 @@ static void cycle(int result, unsigned int expected_holds)
     assert(!armed);
     if (!result)
         assert(power_waits == 1 && shiba_dpm.power_masked == IRQ_COUNT &&
-               shiba_dpm.deadline == (request_key ? 3500 : EXPECTED_WAIT_MS + 100) &&
+               shiba_dpm.deadline == (request_key ? 3500 : EXPECTED_WAIT_MS + EXPECTED_MARGIN_MS) &&
                shiba_dpm.power.fallback != request_key);
 #endif
 }
@@ -580,11 +581,16 @@ def main():
         if "static int shiba_dpm_power_cycle(" in power:
             cycle = section(power, "static int shiba_dpm_power_cycle(")
             wake = [*timers, "-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST", "-DCONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST"]
-            modes.append([*wake, "-DEXPECTED_WAIT_MS=7000"])
+            modes.append([*wake, "-DEXPECTED_WAIT_MS=7000", "-DEXPECTED_MARGIN_MS=500"])
             header = (args.kernel / "include/linux/soc/samsung/shiba-noirq.h").read_text()
             if "CONFIG_SHIBA_PHOSH_METER_TEST" in header:
-                cycle = section(header, "#ifdef CONFIG_SHIBA_PHOSH_METER_TEST", "\n#endif") + cycle
-                modes.append([*wake, "-DCONFIG_SHIBA_PHOSH_METER_TEST", "-DEXPECTED_WAIT_MS=10000"])
+                limits = header.split("#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST\n", 1)[1]
+                cycle = limits.split("#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST", 1)[0] + cycle
+                meter = [*wake, "-DCONFIG_SHIBA_PHOSH_METER_TEST"]
+                modes.append([*meter, "-DEXPECTED_WAIT_MS=10000", "-DEXPECTED_MARGIN_MS=500"])
+                if "CONFIG_SHIBA_PHOSH_METER_LONG_TEST" in header:
+                    modes.append([*meter, "-DCONFIG_SHIBA_PHOSH_METER_LONG_TEST",
+                                  "-DEXPECTED_WAIT_MS=18000", "-DEXPECTED_MARGIN_MS=2500"])
             (work / "power.h").write_text(cycle)
         for extra in modes:
             subprocess.run([*cc, *flags, *extra, "-I", work, "-x", "c", "-", "-o", binary],

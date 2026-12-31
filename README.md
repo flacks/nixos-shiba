@@ -227,6 +227,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   The [fuel-gauge test](docs/phosh.md#current-samples-around-a-ten-second-idle-wait)
   completed three ten-second idle waits. Discharge measured 455–483 mA
   immediately after device resume. Average sleep current remains unknown.
+  [Three longer waits](docs/phosh.md#checking-the-watchdog-before-thaw)
+  lasted 18.16–19.75 seconds. CL0 still had 36–37 seconds left before
+  thaw, and Wi-Fi regained IPv4 within 16.42 seconds of each thaw.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

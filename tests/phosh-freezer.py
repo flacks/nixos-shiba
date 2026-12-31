@@ -203,9 +203,12 @@ def check_sample(sample, minimum):
             "Watchdog sample invalid or too low")
 
 
-def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0, meter=None):
+def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0, meter=None, pre_thaw=None):
     before = [e for e in events if e[0] < begin]
-    after = [e for e in events if e[0] > thaw]
+    # PID 1 may already have reloaded by the time the runner takes its
+    # first sample. Only the long trial has an independent frozen endpoint.
+    boundary = pre_thaw[0] if pre_thaw else thaw
+    after = [e for e in events if e[0] > boundary]
     # The stage 1 feeder closes a nowayout watchdog. Require a matching
     # active reload at close and the subsequent PID 1 takeover before testing.
     handoff = [i for i, line in enumerate(lines[:begin]) if line == HANDOFF]
@@ -221,9 +224,15 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0,
                 all(p["active"] == 1 and p["timeout"] == 60 and p["reload"] == 65455
                     for p in (a, b, c)) and c["boottime_ns"] - a["boottime_ns"] < 60_000_000_000,
                 "Unverified watchdog handoff")
-    during = [e for e in events if begin < e[0] < thaw]
-    require(len(during) == len(cl0) and before and after and
-            before[-1][1] == after[0][1] == SAMPLE, "Missing or interrupted watchdog measurements")
+    during = [e for e in events if begin < e[0] < boundary]
+    early = bool(pre_thaw and after and after[0][1] == PING)
+    if early:
+        require("Restarting tasks: Starting" in lines[boundary + 1:after[0][0]],
+                "PID 1 reloaded before task restart")
+    post_index = int(early)
+    require(len(during) == len(cl0) and before and len(after) > post_index and
+            before[-1][1] == after[post_index][1] == SAMPLE and after[post_index][0] > thaw,
+            "Missing or interrupted watchdog measurements")
     # systemd pings independently. Accept earlier timeleft polling and later
     # observations, but only use the closest samples bracketing the freezer.
     first = next((p for _, tag, p in reversed(before) if tag == PING), None)
@@ -242,27 +251,38 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0,
                 following["timeout"] == 60 and following["reload"] == 65455 and
                 any(s.startswith("systemd-shutdown[1]: ") for s in lines[thaw:i+3]) and
                 "reboot: Restarting system" in lines[i + 2:], "Unexpected watchdog close")
-    pre, post = before[-1][2], after[0][2]
+    pre, post = before[-1][2], after[post_index][2]
     # Each CL0 callback logs its hardware snapshot before reporting seconds.
     # No other reads or reloads may appear while tasks are frozen.
     for (i, tag, sample), (mark, seconds) in zip(during, cl0):
         require(tag == SAMPLE and i + 1 == mark and sample["timeleft"] == seconds,
                 "Mismatched CL0 callback and watchdog sample")
-    for sample, minimum in [(pre, 52), (post, 31)] + [(p, 45) for _, _, p in during]:
-        check_sample(sample, minimum)
-    delta = post["boottime_ns"] - pre["boottime_ns"]
-    require(6_000_000_000 <= delta < 15_000_000_000 and
+    check_sample(pre, 52)
+    check_sample(post, 31)
+    if pre_thaw:
+        require(len({p["pid"] for _, _, p in during}) == 1, "CL0 owner changed while frozen")
+        for (_, _, sample), minimum in zip(during, (56, 34, 31), strict=True):
+            check_sample(sample, minimum)
+        endpoint = during[-1][2]
+        low, high = 21, 26
+    else:
+        for _, _, sample in during:
+            check_sample(sample, 45)
+        endpoint = post
+        low, high = 6, 15
+    delta = endpoint["boottime_ns"] - pre["boottime_ns"]
+    require(low * 10**9 <= delta < high * 10**9 and
             last["boottime_ns"] - first["boottime_ns"] < 60_000_000_000,
             "Invalid watchdog interval")
     if power_waits_us:
-        suspend, resume = (sample for _, _, sample in during)
+        suspend, resume = (sample for _, _, sample in during[:2])
         require(pre["timeleft"] >= 57 and suspend["timeleft"] >= 56,
                 "Insufficient watchdog time before the Power wait")
         if meter:
             # The gauge shares the Type-C bus. All three reads happen
             # outside CL0 suspend, with a shorter UFS check after resume.
             tail_us = 3000000 + meter["resume"]["elapsed_us"] + meter["tail"]["elapsed_us"]
-            require(post["boottime_ns"] - resume["boottime_ns"] >= tail_us * 1000,
+            require(endpoint["boottime_ns"] - resume["boottime_ns"] >= tail_us * 1000,
                     "Missing post-resume observation interval")
             observation_us = tail_us + meter["before"]["elapsed_us"]
         else:
@@ -271,12 +291,19 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0,
                 delta >= freezer_ms * 1_000_000 + (observation_us + power_waits_us) * 1000,
                 "Watchdog interval shorter than the Power test")
     for reading in [p for _, _, p in during] + [post]:
-        elapsed = reading["boottime_ns"] - pre["boottime_ns"]
+        # Preserve the continuous countdown up to the last frozen read.
+        # If a ping won the thaw race, check the next sample against it.
+        reset = early and reading is post
+        elapsed = reading["boottime_ns"] - (last if reset else pre)["boottime_ns"]
+        base = last["reload"] if reset else pre["count"]
         expected = elapsed * 24576000 / (176 * 128 * 1_000_000_000)
-        require(abs(pre["count"] - reading["count"] - expected) <= 3,
+        require(abs(base - reading["count"] - expected) <= 3,
                 "Watchdog did not count down continuously")
-    return dict(watchdog_before_s=pre["timeleft"], watchdog_after_s=post["timeleft"],
-                watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
+    result = dict(watchdog_before_s=pre["timeleft"], watchdog_after_s=post["timeleft"],
+                  watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
+    if pre_thaw:
+        result.update(cl0_pre_thaw_s=endpoint["timeleft"], pid1_reload_before_post=early)
+    return result
 
 
 def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False,
@@ -284,15 +311,16 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_callbacks=False, wifi_callbacks_power=False, wifi_callbacks_unplugged=False,
-           wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_endurance=False, wifi_unplugged=False,
-           standby=None):
+           wifi_callbacks_unplugged_power=False, wifi_meter=False, wifi_meter_long=False, wifi_endurance=False,
+           wifi_unplugged=False, standby=None):
     # Each Power-first trial uses the same boot flags as its timer-only
     # counterpart. Select the expected wakes independently of the capture.
     require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
                  wifi_callbacks, wifi_callbacks_power, wifi_callbacks_unplugged, wifi_callbacks_unplugged_power,
-                 wifi_meter, wifi_endurance, wifi_unplugged)) <= 1,
+                 wifi_meter, wifi_meter_long, wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power or wifi_callbacks_unplugged_power
+    wifi_meter = wifi_meter or wifi_meter_long
     wifi_callbacks_unplugged = wifi_callbacks_unplugged or wifi_callbacks_unplugged_power or wifi_meter
     wifi_callbacks = wifi_callbacks or wifi_callbacks_power or wifi_callbacks_unplugged
     wifi_resume = wifi_resume or wifi_resume_power
@@ -338,7 +366,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
     expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + callbacks + irq_timer + idle_loop + power
     count = wakes if idle_cycles else 1
-    width = expected + idle_cycles + 3 * wifi_meter
+    width = expected + idle_cycles + 3 * wifi_meter + wifi_meter_long
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
     # Each USI parent reports the same registers at probe and resume_noirq.
     # Probe order can vary. Only the callback profiles can repeat those reports.
@@ -351,6 +379,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         require(all(i < records[0][0] for i, _ in usi), "Unexpected USI resume")
     watchdogs = watchdog_records(lines)
     cycles = []
+    pre_thaws = []
     for index in range(count):
         start = index * width
         group = records[start:start + width]
@@ -363,9 +392,12 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
             if index and not wifi_cycles:
                 check_thaw(lines, watchdogs, records[start - 1][0], pos)
         timer_cycle = idle_cycles and (index > 0 or not first_power)
-        result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
-                              late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
-                              power=power, power_timeout=power_timeout or timer_cycle, meter=wifi_meter)
+        result, pre_thaw = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
+                                       late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer,
+                                       idle_loop=idle_loop, power=power, power_timeout=power_timeout or timer_cycle,
+                                       meter=wifi_meter, meter_long=wifi_meter_long)
+        if pre_thaw:
+            pre_thaws.append(pre_thaw)
         if not idle_cycles:
             return result
         if cycles:
@@ -419,7 +451,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         # The original trial keeps the radio off across all three wakes.
         span = width if wifi_cycles else len(records)
         freezes = [(records[i][0], records[i + span - 1][0]) for i in range(0, len(records), span)]
-        result["wifi_resume"] = check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby)
+        result["wifi_resume"] = check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby, pre_thaws)
     return result
 
 
@@ -464,7 +496,7 @@ def radio_lifetime(events, number):
     return check_packet_drain(reports[:5]), acknowledged
 
 
-def check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby):
+def check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby, pre_thaws):
     # Require exactly one complete radio lifetime in each gap. Count
     # every PCIe record so events inside a freeze cannot be ignored.
     starts = [cmd] + [thaw for _, thaw in freezes]
@@ -490,7 +522,7 @@ def check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby):
             require(standby is None or isinstance(row, dict), "Missing standby timing row")
             another = right < len(lines)
             check_thaw(lines, watchdogs, left, first, end=right if another else last,
-                       row=row, next_freeze=another)
+                       row=row, next_freeze=another, pre_thaw=pre_thaws[number - 2] if pre_thaws else None)
             require(events[:len(RESTART)] == RESTART, "Missing or invalid PCIe restart after thaw")
             events = events[len(RESTART):]
         mapped, acknowledged = radio_lifetime(events, number)
@@ -502,7 +534,7 @@ def check_wifi_resume(lines, pcie, watchdogs, cmd, freezes, standby):
                 radio_releases=count, msi_restores=count, dma_maps=maps, pme_acks=acks)
 
 
-def check_overlap(events, marker, row, *, next_freeze):
+def check_overlap(events, marker, row, *, next_freeze, pre_thaw):
     fields = {"verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms",
               "feed_ms", "headroom_s"}
     require(set(row) == fields and all(type(v) is int and 0 <= v <= 999999 for v in row.values()),
@@ -513,7 +545,9 @@ def check_overlap(events, marker, row, *, next_freeze):
     # The runner samples timeleft immediately after taking the thaw
     # timestamp. Match /proc/uptime (10 ms ticks) to the kernel's
     # boottime clock, allowing 50 ms for quantization and scheduling.
-    _, _, post = events[0]
+    post_index = int(events[0][1] == PING)
+    require(len(events) > post_index and events[post_index][1] == SAMPLE, "Missing post-thaw watchdog sample")
+    post = events[post_index][2]
     ping = next(i for i, tag, _ in events if tag == PING)
     if next_freeze:
         # The next pre-freeze sample follows IPv4, network checks and
@@ -526,22 +560,29 @@ def check_overlap(events, marker, row, *, next_freeze):
     def near(sample, ms):
         return abs(sample["boottime_ns"] - post["boottime_ns"] - ms * 1_000_000) <= 50_000_000
 
+    observations = events[post_index + 1:]
     require(any(i < marker and tag == SAMPLE and s["timeleft"] == left and near(s, start)
-                for i, tag, s in events[1:]), "Missing pre-start watchdog margin")
+                for i, tag, s in observations), "Missing pre-start watchdog margin")
+    if pre_thaw:
+        require(ping < marker and feed == verify + row["reload_ms"],
+                "Long trial needs a verified reload at handoff before radio restart")
     if ping > marker or feed > start:
         require(left >= 42, "Insufficient watchdog time for early restart")
-    require(any(i > ping and tag == SAMPLE and s["timeleft"] > post["timeleft"] and near(s, feed)
-                for i, tag, s in events), "Unconfirmed standby watchdog observation")
+    reference = pre_thaw[1] if pre_thaw else post["timeleft"]
+    require(any(i > ping and tag == SAMPLE and s["timeleft"] > reference and near(s, feed) and
+                (not pre_thaw or (i < marker and s["timeleft"] >= 35)) for i, tag, s in observations),
+            "Unconfirmed standby watchdog observation")
 
 
-def check_thaw(lines, watchdogs, thaw, marker, *, end=None, row=None, next_freeze=False):
+def check_thaw(lines, watchdogs, thaw, marker, *, end=None, row=None, next_freeze=False, pre_thaw=None):
     if end is None:
         end = marker
     # Valid ping records contain "timeout=60". Check them separately.
     require(not any(FAULT.search(line) for line in lines[thaw + 1:end] if "SHIBA_WDT_" not in line),
             "Error after idle cycle")
     reloads = []
-    events = [e for e in watchdogs if thaw < e[0] < end]
+    start = pre_thaw[0] if pre_thaw else thaw
+    events = [e for e in watchdogs if start < e[0] < end]
     for i, tag, sample in events:
         if tag == PING:
             require(row is not None or reloads or i < marker, "Late PID 1 reload after thaw")
@@ -553,7 +594,7 @@ def check_thaw(lines, watchdogs, thaw, marker, *, end=None, row=None, next_freez
     require(all(a["sequence"] + 1 == b["sequence"] and b["boottime_ns"] - a["boottime_ns"] < 60_000_000_000
                 for a, b in zip(reloads, reloads[1:])), "Watchdog reload gap after thaw")
     if row is not None:
-        check_overlap(events, marker, row, next_freeze=next_freeze)
+        check_overlap(events, marker, row, next_freeze=next_freeze, pre_thaw=pre_thaw)
 
 
 def meter_sample(line, phase):
@@ -567,9 +608,9 @@ def meter_sample(line, phase):
 
 
 def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, callbacks, irq_timer, idle_loop,
-                 power, power_timeout, meter):
+                 power, power_timeout, meter, meter_long):
     begin, thaw = records[0][0], records[-1][0]
-    require(not any(FAULT.search(line) for line in lines[begin:thaw]),
+    require(not any(FAULT.search(line) for line in lines[begin:thaw] if not (meter_long and PING in line)),
             "Error during storage or task freeze")
     events = iter(records)
 
@@ -604,7 +645,7 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
             seconds = int(match[1])
             cl0.append((index, seconds))
             dpm[f"cl0_{phase}_s"] = seconds
-        require(45 <= dpm["cl0_resume_s"] <= dpm["cl0_suspend_s"] <= 60,
+        require((34 if meter_long else 45) <= dpm["cl0_resume_s"] <= dpm["cl0_suspend_s"] <= 60,
                 "Invalid CL0 callback countdown")
         if irq_timer:
             match = TIMER_RECORD.fullmatch(take())
@@ -629,6 +670,8 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
                     "Unexpected Power IRQ or masked count")
             fallback_us = 10000000 if meter else 7000000
             minimum, limit = (fallback_us, fallback_us + 500000) if power_timeout else (250000, fallback_us)
+            if meter_long:
+                minimum, limit = 18000000, 20500000
             require(bool(fallback) == power_timeout and minimum <= power_us < limit,
                     "Unexpected Power wake source or duration")
             power_waits_us = completed + returned + power_us
@@ -702,12 +745,20 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
     require(totals and int(totals["scsi"]) and all(int(x) < 2**64 for x in totals.groups()),
             "Invalid UFS totals")
     expect("shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0")
+    pre_thaw = None
+    if meter_long:
+        index, line = next(events)
+        prefix = WDT["DEVICE"] + "shiba-cl0: pre-thaw left="
+        match = re.fullmatch(re.escape(prefix) + r"([0-9]{2})", line)
+        require(match and 31 <= int(match[1]) <= 41, "Missing or invalid CL0 pre-thaw checkpoint")
+        pre_thaw = (index, int(match[1]))
+        cl0.append(pre_thaw)
     expect("OOM killer enabled.")
     expect("Restarting tasks: Starting")
     expect("Restarting tasks: Done")
     expect(HOST + "thawed host idle")
     samples = watchdog(lines, watchdogs, begin, thaw, cl0, power_waits_us=power_waits_us,
-                       freezer_ms=user_ms + kernel_ms, meter=dpm.get("meter"))
+                       freezer_ms=user_ms + kernel_ms, meter=dpm.get("meter"), pre_thaw=pre_thaw)
     require(samples["watchdog_sample_ms"] >= (3000 if meter else 6000) + user_ms + kernel_ms,
             "Watchdog interval shorter than freezer stages")
     if scsi:
@@ -716,7 +767,7 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
     return dict(user_freeze_ms=user_ms, kernel_freeze_ms=kernel_ms,
                 ufs_retained_cycles=1, ufs_queues=4, ufs_wlun=1, ufs_frozen_commands=0,
                 ufs_totals={name: int(value) for name, value in totals.groupdict().items()},
-                **samples, **dpm)
+                **samples, **dpm), pre_thaw
 
 
 if __name__ == "__main__":
@@ -755,6 +806,8 @@ if __name__ == "__main__":
                          help="Require noirq callbacks on a Power wake then two timer wakes after USB detach")
     profile.add_argument("--wifi-meter", action="store_true",
                          help="Require battery readings around each of three ten-second timer wakes after USB detach")
+    profile.add_argument("--wifi-meter-long", action="store_true",
+                         help="Require three longer timer wakes and a CL0 reading before every thaw")
     profile.add_argument("--wifi-endurance", action="store_true",
                          help="Require thirty timer wakes with a radio restart and standby timings for each")
     parser.add_argument("--standby-report", type=Path,
@@ -778,6 +831,7 @@ if __name__ == "__main__":
                                 wifi_callbacks_unplugged=args.wifi_callbacks_unplugged,
                                 wifi_callbacks_unplugged_power=args.wifi_callbacks_unplugged_power,
                                 wifi_meter=args.wifi_meter,
+                                wifi_meter_long=args.wifi_meter_long,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

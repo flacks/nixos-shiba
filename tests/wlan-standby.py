@@ -39,6 +39,7 @@ class Standby(unittest.TestCase):
         self.power = False
         self.callbacks = False
         self.meter = False
+        self.meter_long = False
         self.unplugged = False
         self.detached_cc = 0x10
         self.rounds = 3
@@ -153,7 +154,8 @@ class Standby(unittest.TestCase):
             self.assertEqual(args.pop(), "--observe-reload")
             margin = 42 if self.pending else 59
             b.left.write_text(str(margin))
-            b.report = (f"Watchdog seconds before=59 after=50 handoff={margin}\n".encode() +
+            after = 36 if self.meter_long else 50
+            b.report = (f"Watchdog seconds before=59 after={after} handoff={margin}\n".encode() +
                         b"Thaw uptime=100.00\nVerified uptime=100.10\nHandoff uptime=101.00\n")
             if self.station.fault == "early-reload":
                 b.report = b.report.replace(b"101.00", b"100.04")
@@ -173,7 +175,7 @@ class Standby(unittest.TestCase):
                 if self.power:
                     b.phosh = "phosh-wifi-callbacks-unplugged-power"
                 if self.meter:
-                    b.phosh = "phosh-wifi-meter"
+                    b.phosh = "phosh-wifi-meter-long" if self.meter_long else "phosh-wifi-meter"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
@@ -246,7 +248,7 @@ class Standby(unittest.TestCase):
             if self.power:
                 mode = "phosh-wifi-callbacks-unplugged-power"
             if self.meter:
-                mode = "phosh-wifi-meter"
+                mode = "phosh-wifi-meter-long" if self.meter_long else "phosh-wifi-meter"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -341,6 +343,13 @@ class Standby(unittest.TestCase):
         self.assertEqual(self.readers, [])
 
     def test_meter_samples(self):
+        self.check_meter_samples()
+
+    def test_long_meter_samples(self):
+        self.meter_long = True
+        self.check_meter_samples()
+
+    def check_meter_samples(self):
         self.callbacks = self.meter = True
         self.usb()
         gauge = self.worker["SYS"] / "class/power_supply/shiba-battery"
@@ -349,6 +358,7 @@ class Standby(unittest.TestCase):
         (gauge / "current_avg").write_text("-175000\n")
         (gauge / "voltage_now").write_text("4023000\n")
         self.exercise()
+        self.assertEqual(self.readers, [])
         self.assertEqual(json.loads((self.folder / "network.json").read_bytes()),
                          [dict(current_ua=-350000, avg_ua=-175000, voltage_uv=4023000)] * 3)
         for raw in ("9999999\n", "4023000\nextra\n", "-1\n", "0\n", "4.2\n"):
@@ -357,6 +367,9 @@ class Standby(unittest.TestCase):
                 self.worker["network_sample"]()
 
     def test_callbacks_unplugged_round_limit(self):
+        for mode in ("phosh-wifi-meter", "phosh-wifi-meter-long"):
+            with self.assertRaises(ValueError):
+                self.worker["preflight"](self.station.station, 4, mode, detached=True)
         with self.assertRaises(ValueError):
             self.worker["preflight"](self.station.station, 4, "phosh-wifi-callbacks-unplugged", detached=True)
         with self.assertRaises(ValueError):
@@ -607,6 +620,16 @@ class Standby(unittest.TestCase):
         for raw in (b"41", b"61", b"0", b"42x", b"51\n" + template + b"51"):
             with self.assertRaises(ValueError):
                 parse(template + raw)
+
+    def test_meter_pre_thaw_handoff(self):
+        parse = self.worker["handoff"]
+        def sample(after, left):
+            return f"Watchdog seconds before=59 after={after} handoff={left}".encode()
+        for after, left in ((31, 35), (36, 59), (41, 42)):
+            self.assertIsNone(parse(sample(after, left), pre_thaw=True))
+        for after, left in ((30, 60), (31, 34), (41, 41), (42, 59), (50, 59), (40, 61)):
+            with self.subTest(after=after, left=left), self.assertRaises(ValueError):
+                parse(sample(after, left), pre_thaw=True)
 
     def test_stalled_launch_deadline(self):
         pending = Future()

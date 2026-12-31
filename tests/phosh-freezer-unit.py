@@ -505,6 +505,104 @@ for ua, uv, us, timer in ((-10000000, 3000000, 1, 10000000), (10000000, 4600000,
     assert cycle["dpm_power_returned_us"] == timer
     assert cycle["meter"]["before"] == dict(current_ua=ua, avg_ua=-100000, voltage_uv=uv, elapsed_us=us)
 
+
+def long_meter_run():
+    # Keep the shorter meter test's radio lifetimes and readings. PID 1
+    # reloads during task restart, before the first userspace read, then
+    # after that read in consecutive rounds.
+    run = meter_run[:meter_run.index(sample(123, 3))]
+    for i in range(3):
+        base = 120 + 50 * i
+        start = meter_run.index(f"{CYCLE}{i + 1} begin")
+        stop = meter_run.index(FREEZE[-1], start)
+        if i:
+            run.append(ping(43 + 2 * i, base))
+        run.append(sample(base + 3, 3))
+        reload = ping(44 + 2 * i, base + (28 if i < 2 else 29))
+        for line in meter_run[start:stop + 1]:
+            if "SHIBA_WDT_SAMPLE" in line:
+                age = 3.25 if line == sample(123.25 + i * 30, 3.25) else 24.25
+                line = sample(base + age, age)
+            if "shiba-cl0: resume" in line:
+                line = CL0 + "shiba-cl0: resume left=35"
+            run.append(line.replace(f"returned_us={10200000 + i}", f"returned_us={19200000 + i}"))
+            if line == FREEZE[10]:
+                run.extend([sample(base + 27.5, 27.5), CL0 + "shiba-cl0: pre-thaw left=32"])
+            if i == 0 and line == FREEZE[-3]:
+                run.append(reload)
+        if i == 1:
+            run.append(reload)
+        run.append(sample(base + 28.25, 0.25 if i < 2 else 28.25))
+        if i == 2:
+            run.append(reload)
+        run.extend([sample(base + 29.75, 1.75 if i < 2 else 0.75), sample(base + 30, 2 if i < 2 else 1)])
+        run.extend(RESTART + radio(i + 2))
+    return run
+
+
+meter_long = long_meter_run()
+long_rows = [dict(early, feed_ms=1500, headroom_s=58 if i < 2 else 59) for i in range(3)]
+meter_long_report = dict(usb_report, cycles=long_rows)
+meter_long_profile = dict(wifi_meter_long=True, standby=meter_long_report)
+meter_long_good = dict(meter_good, cycles=[
+    dict(cycle, dpm_power_returned_us=19200000 + i, cl0_resume_s=35, cl0_pre_thaw_s=32, watchdog_sample_ms=24500,
+         watchdog_after_s=59 if i < 2 else 31, pid1_reload_before_post=i < 2)
+    for i, cycle in enumerate(meter_good["cycles"])])
+assert report(capture(meter_long), **meter_long_profile) == meter_long_good
+reject(meter_long, wifi_meter_long=True)
+reject(meter_long, wifi_meter=True, **meter_long_profile)
+reject(meter_long, **meter_profile)
+reject(meter_run, **meter_long_profile)
+reject(meter_long, wifi_meter_long=True, standby=dict(meter_long_report, power=True))
+for timer in (18000000, 20499999):
+    valid = [line.replace("returned_us=19200000", f"returned_us={timer}") for line in meter_long]
+    assert report(capture(valid), **meter_long_profile)["cycles"][0]["dpm_power_returned_us"] == timer
+valid = [sample(121.625, 1.625) if line == sample(123, 3) else line for line in meter_long]
+assert report(capture(valid), **meter_long_profile)["cycles"][0]["watchdog_sample_ms"] == 25875
+reject([sample(121.5, 1.5) if line == sample(123, 3) else line for line in meter_long], **meter_long_profile)
+for original, bad in (("returned_us=19200000", "returned_us=17999999"),
+                      ("returned_us=19200001", "returned_us=20500000"),
+                      ("fallback=1 returned_us=19200002", "fallback=0 returned_us=19200002"),
+                      ("pre-thaw left=32", "pre-thaw left=33"), ("pre-thaw left=32", "pre-thaw left=032"),
+                      (sample(147.5, 27.5), sample(147.5, 27.5).replace("pid=539", "pid=540")),
+                      (sample(144.25, 24.25), sample(144.25, 24.25).replace("pid=539", "pid=541")),
+                      (ping(44, 148), ping(44, 148).replace("pid=1", "pid=2")),
+                      (ping(46, 198), ping(47, 198)), (sample(148.25, 0.25), sample(148.25, 28.25)),
+                      (sample(149.75, 1.75), sample(149.75, 26.25)),
+                      (sample(248.25, 28.25), sample(248.25, 0.25))):
+    altered = [line.replace(original, bad) for line in meter_long]
+    assert altered != meter_long
+    reject(altered, **meter_long_profile)
+for i, line in enumerate(meter_long):
+    if "shiba-cl0: pre-thaw " in line:
+        reject(meter_long[:i] + meter_long[i + 1:], **meter_long_profile)
+        reject(meter_long[:i + 1] + meter_long[i:], **meter_long_profile)
+        reject(meter_long[:i] + ["intervening record"] + meter_long[i:], **meter_long_profile)
+        reject(meter_long[:i - 1] + meter_long[i:], **meter_long_profile)
+for event in (ping(44, 148), ping(46, 198), ping(48, 249),
+              sample(148.25, 0.25), sample(198.25, 0.25), sample(248.25, 28.25)):
+    reject([s for s in meter_long if s != event], **meter_long_profile)
+wrong = meter_long.copy()
+wrong.insert(wrong.index(sample(147.5, 27.5)), ping(44, 147))
+reject(wrong, **meter_long_profile)
+for before in ("OOM killer enabled.", "Restarting tasks: Starting"):
+    wrong = meter_long.copy()
+    wrong.remove(ping(44, 148))
+    wrong.insert(wrong.index(before), ping(44, 148))
+    reject(wrong, **meter_long_profile)
+wrong = meter_long.copy()
+wrong[wrong.index(sample(147.5, 27.5))] = sample(147.125, 27.125)
+reject(wrong, **meter_long_profile)  # The three-second tail must finish before the checkpoint.
+wrong = meter_long.copy()
+at = wrong.index(sample(147.5, 27.5))
+checkpoint = wrong[at:at + 2]
+del wrong[at:at + 2]
+wrong[at + 1:at + 1] = checkpoint
+reject(wrong, **meter_long_profile)
+for key, value in (("headroom_s", 57), ("feed_ms", 1501), ("reload_ms", 1), ("feed_ms", 2000)):
+    rows = [dict(long_rows[0], **{key: value}), *long_rows[1:]]
+    reject(meter_long, wifi_meter_long=True, standby=dict(meter_long_report, cycles=rows))
+
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True)
 reject(usb_callbacks_power, wifi_callbacks_unplugged_power=True, wifi_callbacks_unplugged=True,
        standby=usb_power_report)
@@ -1019,6 +1117,9 @@ with tempfile.TemporaryDirectory() as tmp:
     unplugged_path.write_text(json.dumps(usb_report))
     usb_args = ["--wifi-callbacks-unplugged", "--standby-report", str(unplugged_path)]
     meter_args = ["--wifi-meter", *usb_args[1:]]
+    meter_long_path = Path(tmp) / "meter-long.json"
+    meter_long_path.write_text(json.dumps(meter_long_report))
+    meter_long_args = ["--wifi-meter-long", "--standby-report", str(meter_long_path)]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
     usb_power_args = ["--wifi-callbacks-unplugged-power", "--standby-report", str(usb_power_path)]
@@ -1047,6 +1148,13 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(unplugged), ["--wifi-unplugged"], None),
             (capture(usb_callbacks), usb_args, usb_callbacks_good),
             (capture(meter_run), meter_args, meter_good),
+            (capture(meter_long), meter_long_args, meter_long_good),
+            (capture(meter_long), ["--wifi-meter-long"], None),
+            (capture(meter_long), [*meter_long_args, "--wifi-meter"], None),
+            (capture(meter_long), ["--wifi-meter-l", *meter_long_args[1:]], None),
+            (capture(meter_long), meter_args, None),
+            (capture(meter_run), meter_long_args, None),
+            (capture([s.replace("pre-thaw left=32", PRIVATE) for s in meter_long]), meter_long_args, None),
             (capture(meter_run), ["--wifi-meter"], None),
             (capture(meter_run), ["--wifi-met", *usb_args[1:]], None),
             (capture(meter_run), [*meter_args, usb_args[0]], None),
