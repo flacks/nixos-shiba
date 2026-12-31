@@ -145,7 +145,8 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
-    require(not (callbacks and irq_timer), "Unexpected timer trial with noirq callbacks")
+    require(not callbacks or (not power and irq_timer == idle_loop),
+            "Expected immediate resume or both timer controls with noirq callbacks")
     noirq = noirq or callbacks or irq_timer
     late = late or noirq
     devpm = devpm or late
@@ -262,8 +263,9 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False, irq_timer=False,
-           idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
+def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False,
+           callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, power_timeout=False,
+           idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_endurance=False, wifi_unplugged=False, standby=None):
     # Each radio profile accepts a timer-only or Power-first run on the
@@ -282,6 +284,9 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                 all(standby.get(key) is True for key in ("active", "associated", "ipv4")) and
                 isinstance(standby.get("cycles"), list) and len(standby["cycles"]) == wakes,
                 "Expected matching standby report")
+    # The wired idle trial combines two existing boot options.
+    callbacks = callbacks or callbacks_idle
+    idle_loop = idle_loop or callbacks_idle
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
                       noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
@@ -312,7 +317,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     width = expected + idle_cycles
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
     # Each USI parent reports the same registers at probe and resume_noirq.
-    # Probe order can vary. Only the callback profile can repeat those reports.
+    # Probe order can vary. Only the callback profiles can repeat those reports.
     usi = [(i, line) for i, line in enumerate(lines) if "adapter-only USI" in line]
     if callbacks:
         require(len(usi) == 4 and sorted(line for i, line in usi if cmd < i < records[0][0]) == USI_RECORDS,
@@ -672,6 +677,8 @@ if __name__ == "__main__":
     profile.add_argument("--late", action="store_true", help="Require late suspend and early resume")
     profile.add_argument("--noirq", action="store_true", help="Require the IRQ-only noirq walk")
     profile.add_argument("--callbacks", action="store_true", help="Require PMU, HSI2C, USI and bus noirq callbacks")
+    profile.add_argument("--callbacks-idle", action="store_true",
+                         help="Require noirq callbacks across the IRQ timer and s2idle timer wake")
     profile.add_argument("--irq-timer", action="store_true", help="Require timer delivery with device IRQs suspended")
     profile.add_argument("--idle-loop", action="store_true", help="Require a timer wake from the s2idle loop")
     profile.add_argument("--power-wake", action="store_true", help="Require a Power wake before the fallback")
@@ -700,7 +707,7 @@ if __name__ == "__main__":
             require(isinstance(standby, dict), "Invalid standby report")
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
                                 devpm=args.devpm, late=args.late, noirq=args.noirq, callbacks=args.callbacks,
-                                irq_timer=args.irq_timer,
+                                callbacks_idle=args.callbacks_idle, irq_timer=args.irq_timer,
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
                                 power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,

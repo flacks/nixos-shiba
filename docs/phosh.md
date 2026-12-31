@@ -983,9 +983,9 @@ after the first cycle produced a Goodix interrupt, contact and release.
 The lock screen was visible and the lock timer continued advancing.
 The repeat ran unattended. On both returns to B the disk unlocked
 automatically, Wi-Fi passed DNS and HTTPS, and the slot records and 36
-boot ranges matched. Both cycles reversed immediately. Testing a timed
-idle interval with these callbacks and measuring battery drain remain
-separate steps.
+boot ranges matched. Both cycles reversed immediately. The
+[timed callback test](#timer-wake-with-driver-callbacks) adds an idle
+interval while the devices remain suspended.
 
 ### Timer delivery with device interrupts suspended
 
@@ -1148,6 +1148,80 @@ the 1 MiB SSH transfers matched on both sides of each test.
 Both normal restarts from slot B restored automatic unlock, Phosh,
 wvkbd and Wi-Fi. DNS and HTTPS passed over Wi-Fi. Both slot records
 and all 36 saved boot ranges matched after each return.
+
+### Timer wake with driver callbacks
+
+This wired test combines the preceding timer wake with the
+[eight platform devices](#driver-callbacks-with-interrupts-suspended).
+Use a fresh USB boot and keep the cable connected. Leave Phosh
+locked. Wi-Fi stays off, and storage and USB stay powered.
+
+Before each wait, Linux checks that all six expected suspend calls
+succeeded, no resume method has run and no driver reported an error.
+First a 200 ms timer wakes the waiting task. Then a second 200 ms
+timer wakes the suspend-to-idle loop. An incomplete callback set or
+a failed timer control stops the test and starts device resume.
+The profile excludes Power wake and leaves system suspend disabled.
+
+Use the same private inputs and recovery image as for the idle-loop test.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-callbacks.py "$linux"
+python3 -IB tests/phosh-idle-loop.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshCallbacksIdleKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-callbacks-idle "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-callbacks-idle --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-callbacks-idle.img"
+```
+
+Verify the temporary kernel and run the test once. Capture serial
+output from boot through the watchdog reload.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --callbacks-idle' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --callbacks-idle "$capture"
+```
+
+Require the same suspended IRQ count across both waits. The primary
+timer must observe idle entry, and the loop must return before the
+420 ms fallback. Check that all eight resume methods succeeded and
+both USI controllers retained their original register values.
+
+#### Timed callback results on December 31
+
+Two fresh USB boots of the same image entered the suspend-to-idle
+loop. The primary timer woke the loop both times. Neither backup
+timer fired. The control and idle intervals have separate start times.
+
+| Boot | Control timer | Idle timer | Idle return including cleanup | IRQs masked / restored |
+| --- | ---: | ---: | ---: | ---: |
+| First | 206.381 ms | 207.961 ms | 207.997 ms | 14 / 14 |
+| Repeat | 206.008 ms | 207.969 ms | 207.981 ms | 14 / 14 |
+
+Both runs completed all 710 prepared devices, including 285 direct
+completions. All 425 noirq entries returned, with six suspend and
+eight resume calls. Both USI controllers retained their settings.
+All seven SCSI units resumed. No UFS commands ran while frozen. The
+direct reads, post-thaw writes and watchdog reloads passed.
+
+The shell and keyboard kept their original processes and Phosh
+stayed locked. The USB device and host network interface stayed
+enumerated. The 1 MiB transfers matched before and after each run,
+and the port controller returned unchanged readings over I²C.
+Both tests ran unattended with Wi-Fi off. Both normal restarts from
+B restored automatic unlock, Phosh, wvkbd and Wi-Fi. DNS and HTTPS
+passed over Wi-Fi. Both slot records and all 36 boot ranges matched.
+The tests measured Linux timer and wake behavior. Battery current and
+firmware sleep remain untested on this profile.
 
 ### Power wake from the suspend-to-idle loop
 

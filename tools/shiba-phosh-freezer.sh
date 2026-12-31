@@ -55,10 +55,10 @@ if (($#)); then
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
         --power-wake) power_wake=1 ;&
-        --idle-loop) idle_loop=1 ;&
+        --idle-loop|--callbacks-idle) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --callbacks|--noirq)
-            if [[ $1 == --callbacks ]]; then callbacks=1; fi
+            if [[ $1 == --callbacks || $1 == --callbacks-idle ]]; then callbacks=1; fi
             noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
@@ -360,18 +360,41 @@ callback_inventory() {
     ((count == 8))
 }
 callback_report() {
-    dmesg --kernel --notime --color=never | awk -v expected="$1" '
+    dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" '
+        function in_window(start, finish, limit) {
+            return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
+                   start>=200000 && start<=finish && finish<limit
+        }
+        /shiba-dpm: timer_ms=/ {
+            timers++
+            split($4, f, "="); split($5, t, "="); split($6, irq, "=")
+            if (!idle || reports || !in_window(f[2], t[2], 500000) || irq[2] !~ /^[1-9][0-9]*$/ ||
+                irq[2]<3 || irq[2]>65535 ||
+                $0 != "PM: shiba-dpm: timer_ms=200 fired_us=" f[2] " completed_us=" t[2] " still_masked=" irq[2]) bad=1
+        }
+        /shiba-dpm: idle_ms=/ {
+            waits++
+            split($4, f, "="); split($5, t, "=")
+            if (timers!=1 || reports || !in_window(f[2], t[2], 420000) ||
+                $0 != "PM: shiba-dpm: idle_ms=200 fired_us=" f[2] " returned_us=" t[2] " entered=1 fallback=0 masked=" irq[2]) bad=1
+        }
+        /shiba-dpm: power_irq=/ {bad=1}
         /shiba-callbacks:/ {
             reports++
-            if ($0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
+            if (waits!=idle || $0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
         }
         /shiba-dpm: noirq=/ {
             counts++
             split($3, n, "=")
-            if (n[2] !~ /^[1-9][0-9]*$/ ||
+            if (reports!=1 || n[2] !~ /^[1-9][0-9]*$/ ||
                 $0 != "PM: shiba-dpm: noirq=" n[2] " restored=" n[2] " suspend_noirq=6 resume_noirq=8") bad=1
         }
-        END {exit bad || reports!=expected || counts!=expected}'
+        idle && /shiba-dpm: irqs=/ {
+            restored++
+            if (counts!=1 || $0 != "PM: shiba-dpm: irqs=" irq[2] " masked=" irq[2] " unmasked=" irq[2]) bad=1
+        }
+        END {exit bad || reports!=expected || counts!=expected ||
+                  timers!=expected*idle || waits!=expected*idle || restored!=expected*idle}'
 }
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb

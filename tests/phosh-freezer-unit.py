@@ -97,6 +97,9 @@ IDLE_FLAG = "shiba.phosh_idle_loop=1"
 IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=11"
 LOOP = [BANNER, TIMED[1] + " " + IDLE_FLAG] + TIMED[2:]
 LOOP.insert(LOOP.index(DEVICES), IDLE)
+CALLBACKS_IDLE = [BANNER, f"{CALLBACKS[1]} {TIMER_FLAG} {IDLE_FLAG}"] + CALLBACKS[2:]
+at = CALLBACKS_IDLE.index(CALLBACKS_REPORT)
+CALLBACKS_IDLE[at:at] = [TIMER, IDLE]
 POWER_FLAG = "shiba.phosh_power_wake=1"
 CYCLES_FLAG = "shiba.phosh_idle_cycles=1"
 THAW_FLAG = "shiba.phosh_thaw_pcie=1"
@@ -278,6 +281,8 @@ assert timer_good == dict(noirq_good, dpm_timer_ms=200, dpm_fired_us=205000, dpm
 idle_good = report(capture(LOOP), idle_loop=True)
 assert idle_good == dict(timer_good, dpm_idle_ms=200, dpm_idle_fired_us=204000, dpm_idle_returned_us=204050,
                          dpm_idle_entered=True, dpm_idle_fallback=False, dpm_idle_masked=11)
+callbacks_idle_good = dict(idle_good, dpm_suspend_noirq=6, dpm_resume_noirq=8)
+assert report(capture(CALLBACKS_IDLE), callbacks_idle=True) == callbacks_idle_good
 power_good = report(capture(POWER), power_wake=True)
 assert power_good == dict(idle_good, dpm_power_irq=97, dpm_power_entered=True, dpm_power_fallback=False,
                           dpm_power_returned_us=3500000, dpm_power_masked=13, dpm_still_masked=13,
@@ -432,6 +437,8 @@ for profile, run in profiles:
     reject(run + [USI11], **profile)
     reject(CALLBACKS, **profile)
     reject(run, callbacks=True)
+    reject(CALLBACKS_IDLE, **profile)
+    reject(run, callbacks_idle=True)
     for event in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
         reject(run + [event], **profile)
@@ -718,6 +725,37 @@ for boundary in (SUSPEND, CALLBACKS_REPORT, FREEZE[-1]):
 reject(CALLBACKS + [FREEZE[0]], callbacks=True)
 reject(CALLBACKS + ["shiba-callbacks: rejected"], callbacks=True)
 reject(CALLBACKS, callbacks=True, irq_timer=True)
+reject(CALLBACKS, callbacks_idle=True)
+reject(CALLBACKS_IDLE, callbacks=True)
+for flag in (NOIRQ_FLAG, CALLBACKS_FLAG, TIMER_FLAG, IDLE_FLAG):
+    for bad in ("", flag[:-1] + "0", flag + " " + flag):
+        reject([BANNER, CALLBACKS_IDLE[1].replace(flag, bad)] + CALLBACKS_IDLE[2:], callbacks_idle=True)
+for flag in (POWER_FLAG, CYCLES_FLAG, THAW_FLAG, WIFI_FLAG, RESUME_FLAG, WIFI_CYCLES_FLAG):
+    reject([BANNER, CALLBACKS_IDLE[1] + " " + flag] + CALLBACKS_IDLE[2:], callbacks_idle=True)
+for i, line in enumerate(CALLBACKS_IDLE):
+    if line in (TIMER, IDLE, USI11, USI20, CALLBACKS_REPORT, CALLBACKS_DEVICES):
+        reject(CALLBACKS_IDLE[:i] + CALLBACKS_IDLE[i + 1:], callbacks_idle=True)
+        reject(CALLBACKS_IDLE[:i + 1] + CALLBACKS_IDLE[i:], callbacks_idle=True)
+    if line in (IDLE, CALLBACKS_REPORT, CALLBACKS_DEVICES):
+        reject(CALLBACKS_IDLE[:i - 1] + [line, CALLBACKS_IDLE[i - 1]] + CALLBACKS_IDLE[i + 1:],
+               callbacks_idle=True)
+at = CALLBACKS_IDLE.index(CALLBACKS_DEVICES)
+reject(CALLBACKS_IDLE[:at] + ["interrupted"] + CALLBACKS_IDLE[at:], callbacks_idle=True)
+for old, new in (("205000", "199999"), ("204050", "420000"), ("fallback=0", "fallback=1"),
+                 ("still_masked=11", "still_masked=10"), ("buses=4/4", "buses=3/4"),
+                 ("suspend_noirq=6", "suspend_noirq=0"), ("OPTION=00000001", "OPTION=00000002")):
+    reject([s.replace(old, new) for s in CALLBACKS_IDLE], callbacks_idle=True)
+# A callback trial with only the IRQ timer can be internally consistent but is not an allowed profile.
+timer_only = [s.replace(IDLE_FLAG, "") for s in CALLBACKS_IDLE if s != IDLE]
+reject(timer_only, callbacks=True, irq_timer=True)
+reject(timer_only, callbacks_idle=True)
+callbacks_power = [BANNER, POWER[1] + " " + CALLBACKS_FLAG, USI20, USI11] + POWER[2:]
+at = next(i for i, s in enumerate(callbacks_power) if "shiba-cl0: suspend" in s) + 1
+callbacks_power[at:at] = [USI11, USI20]
+at = callbacks_power.index(DEVICES)
+callbacks_power[at:at + 1] = [CALLBACKS_REPORT, CALLBACKS_DEVICES]
+reject(callbacks_power, callbacks_idle=True, power_wake=True)
+reject(callbacks_power, callbacks_idle=True)
 for old, new in (("270", "272"), ("270", "0270"), ("270", PRIVATE), ("restored=270", "restored=269"),
                  ("suspend_noirq=0", "suspend_noirq=1"), ("resume_noirq=0", "resume_noirq=1"),
                  ("11", "2"), ("11", "65536"), ("11", "011"), ("irqs=11", "irqs=10"),
@@ -791,6 +829,13 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(CALLBACKS), ["--noirq"], None),
             (capture(NOIRQ), ["--callbacks"], None),
             (capture([s.replace("usi=2", PRIVATE) for s in CALLBACKS]), ["--callbacks"], None),
+            (capture(CALLBACKS_IDLE), ["--callbacks-idle"], callbacks_idle_good),
+            (capture(CALLBACKS_IDLE), ["--callbacks-i"], None),
+            (capture(CALLBACKS_IDLE), ["--callbacks", "--idle-loop"], None),
+            (capture(CALLBACKS_IDLE), ["--callbacks-idle", "--power-wake"], None),
+            (capture(CALLBACKS_IDLE), ["--callbacks"], None),
+            (capture(CALLBACKS_IDLE), ["--idle-loop"], None),
+            (capture(timer_only), ["--callbacks-idle"], None),
             (capture(TIMED), ["--irq-timer"], timer_good),
             (capture(LOOP), ["--idle-loop"], idle_good),
             (capture(POWER), ["--power-wake"], power_good),

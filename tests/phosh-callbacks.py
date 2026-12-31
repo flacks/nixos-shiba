@@ -112,6 +112,11 @@ static struct {
     int owner, irqs, masked, unmasked;
     unsigned int noirq_calls, restore_calls, late, syscore, noirq, restored;
     struct shiba_callback_set callbacks;
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+    unsigned long long timer_ns;
+    unsigned int fired_us, completed_us;
+    int still_masked, idle, idle_masked;
+#endif
 } shiba_dpm;
 static int current = 1, async_error;
 static bool held, locked, masked;
@@ -212,6 +217,51 @@ static int dpm_suspend_noirq(pm_message_t state)
     return 0;
 }
 
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+enum wait_case { OK, TIMEOUT, BROKEN_SUSPEND, EARLY_RESUME, IDLE_ERROR };
+static enum wait_case scenario;
+static unsigned int timers, waits, drains;
+typedef unsigned long long u64;
+static u64 now;
+struct timer_list { bool armed; };
+#define jiffies 0
+#define msecs_to_jiffies(n) (n)
+#define NSEC_PER_MSEC 1000000ULL
+#define NSEC_PER_USEC 1000ULL
+#define ktime_get_boottime_ns() now
+#define init_completion(c) ((void)0)
+#define timer_setup_on_stack(t, fn, flags) ((t)->armed = false)
+#define timer_destroy_on_stack(t) assert(!(t)->armed)
+#define wait_for_completion_timeout(c, limit) ((void)assert((limit) == 500), scenario != TIMEOUT)
+static void mod_timer(struct timer_list *t, unsigned long expiry)
+{
+    assert(held && masked && !t->armed && !timers && expiry == 201);
+    assert(calls[0] == SHIBA_SUSPEND_MASK && !calls[1]);
+    timers++;
+    t->armed = true;
+    now += expiry * NSEC_PER_MSEC;
+    shiba_dpm.timer_ns = now;
+}
+static void timer_delete_sync(struct timer_list *t)
+{
+    assert(t->armed && !drains);
+    t->armed = false;
+    drains++;
+    if (scenario == BROKEN_SUSPEND)
+        shiba_dpm.callbacks.failed = true;
+    if (scenario == EARLY_RESUME)
+        shiba_dpm.restore_calls++;
+}
+#include "timers.h"
+static int shiba_dpm_idle_wait(int *idle)
+{
+    assert(idle == &shiba_dpm.idle && held && masked && drains == 1 && !waits);
+    assert(shiba_dpm_wait_ready() && shiba_dpm.still_masked == 14);
+    waits++;
+    return scenario == IDLE_ERROR ? -EIO : 0;
+}
+#endif
+
 #include "cycle.h"
 
 static void reset(void)
@@ -221,6 +271,10 @@ static void reset(void)
     shiba_dpm.owner = current;
     shiba_dpm.late = ARRAY_SIZE(devices);
     async_error = holds = 0;
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+    scenario = OK;
+    now = timers = waits = drains = 0;
+#endif
     for (int i = 0; i < 2; i++)
         calls[i] = omit[i] = fail[i] = bind[i] = 0;
 }
@@ -231,7 +285,33 @@ static void cycle(int result, unsigned int expected_holds)
     assert(holds == expected_holds && !held && !locked && !masked && !generic && !forced);
     if (!expected_holds)
         assert(!calls[0] && !calls[1]);
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+    if (!result)
+        assert(timers == 1 && waits == 1 && drains == 1 && shiba_dpm.idle_masked == 14);
+    if (!expected_holds || omit[0] || fail[0] || bind[0])
+        assert(!timers && !waits);
+#endif
 }
+
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+static void timed_failures(void)
+{
+    reset();
+    shiba_dpm.noirq_calls = 6;
+    assert(!shiba_dpm_wait_ready());
+    shiba_dpm.callbacks.done[0] = SHIBA_SUSPEND_MASK;
+    assert(shiba_dpm_wait_ready());
+    shiba_dpm.callbacks.done[1] = BIT(SHIBA_PMU);
+    assert(!shiba_dpm_wait_ready());
+    for (int i = TIMEOUT; i <= IDLE_ERROR; i++) {
+        reset();
+        scenario = i;
+        cycle(-EIO, 1);
+        assert(timers == 1 && drains == 1 && waits == (i == IDLE_ERROR));
+        assert(calls[1] == SHIBA_RESUME_MASK && shiba_dpm.unmasked == 14);
+    }
+}
+#endif
 
 static void inventory(void)
 {
@@ -373,6 +453,9 @@ int main(void)
     inventory();
     run_guards();
     failures();
+#ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
+    timed_failures();
+#endif
     /* The real bus callbacks would touch runtime PM on a managed bus. */
     devices[SHIBA_AMBA].data = &devices[SHIBA_AMBA];
     assert(simple_pm_bus_suspend(&devices[SHIBA_AMBA]) == -EOPNOTSUPP && forced == 1);
@@ -411,10 +494,13 @@ def main():
             section(power, "static int shiba_noirq_run("))
         (work / "cycle.h").write_text(section(power, "static int shiba_dpm_noirq_cycle("))
         binary = work / "model"
-        subprocess.run([*cc, *flags, "-I", work, "-x", "c", "-", "-o", binary],
-                       input=MODEL, text=True, check=True)
-        subprocess.run([binary], check=True, timeout=15)
-    print("Phosh noirq callbacks: 6 suspend, 8 resume, transparent buses, unwind and Zuma I2C bypass passed")
+        (work / "timers.h").write_text(section(power, "static bool shiba_dpm_wait_ready(") +
+                                        section(power, "static int shiba_dpm_timer_wait("))
+        for extra in ([], ["-DCONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST", "-DCONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST"]):
+            subprocess.run([*cc, *flags, *extra, "-I", work, "-x", "c", "-", "-o", binary],
+                           input=MODEL, text=True, check=True)
+            subprocess.run([binary], check=True, timeout=15)
+    print("Phosh noirq callbacks: immediate and timed paths, dispatch, unwind and Zuma I2C bypass passed")
 
 
 if __name__ == "__main__":

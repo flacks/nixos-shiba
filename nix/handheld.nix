@@ -269,6 +269,20 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --idle-loop wlan-keys.config .config
     '';
   });
+  # Keep the driver noirq callbacks active across both timed waits.
+  stablePhoshCallbacksIdleKernel = stablePhoshIdleLoopKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-callbacks-idle";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > idle.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks-idle.patch}
+      bash scripts/config --enable SHIBA_PHOSH_CALLBACKS_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y > callbacks.enabled
+      cmp idle.enabled callbacks.enabled
+    '';
+  });
   # Follow the idle-loop control with a Power wake and a timer fallback.
   stablePhoshPowerWakeKernel = stablePhoshIdleLoopKernel.overrideAttrs (old: {
     pname = "shiba-phosh-power-wake";

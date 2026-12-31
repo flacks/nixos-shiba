@@ -1,0 +1,35 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -59 +59 @@
+-/* Only the immediate wired test can select driver noirq callbacks. */
++/* Only wired tests with Wi-Fi off can select driver noirq callbacks. */
+@@ -2741,0 +2742,12 @@
++/* Enter either timed wait only with the entire suspend pass complete. */
++static bool shiba_dpm_wait_ready(void)
++{
++#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
++	return !shiba_dpm.callbacks.failed && shiba_dpm.noirq_calls == 6 &&
++	       shiba_dpm.callbacks.done[0] == SHIBA_SUSPEND_MASK &&
++	       !shiba_dpm.restore_calls && !shiba_dpm.callbacks.done[1];
++#else
++	return !shiba_dpm.noirq_calls;
++#endif
++}
++
+@@ -2749 +2761 @@
+-	if (shiba_dpm.masked != shiba_dpm.irqs || shiba_dpm.noirq_calls ||
++	if (shiba_dpm.masked != shiba_dpm.irqs || !shiba_dpm_wait_ready() ||
+@@ -2819 +2831,2 @@
+-		if (!ret && time_after_eq(jiffies + msecs_to_jiffies(750), shiba_dpm.deadline))
++		if (!ret && (!shiba_dpm_wait_ready() ||
++			     time_after_eq(jiffies + msecs_to_jiffies(750), shiba_dpm.deadline)))
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -478 +478,2 @@
+-	depends on SHIBA_PHOSH_NOIRQ_TEST && !SHIBA_PHOSH_IRQ_TIMER_TEST
++	depends on SHIBA_PHOSH_NOIRQ_TEST && !SHIBA_PHOSH_POWER_WAKE_TEST
++	depends on !SHIBA_PHOSH_IRQ_TIMER_TEST || SHIBA_PHOSH_IDLE_LOOP_TEST
+@@ -482 +483,2 @@
+-	  callbacks before masking interrupts and resume immediately.
++	  callbacks before masking interrupts. Resume immediately unless
++	  the wired timer and suspend-to-idle controls are both selected.

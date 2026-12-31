@@ -258,7 +258,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected v4 settings for the Phosh idle loop test")
     if phosh_irq_timer and not phosh_noirq:
         raise ValueError("Unexpected v4 settings for the Phosh IRQ timer test")
-    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer):
+    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer != phosh_idle_loop or phosh_power_wake):
         raise ValueError("Unexpected v4 settings for the Phosh noirq callbacks")
     if phosh_noirq and not phosh_late:
         raise ValueError("Unexpected v4 settings for the Phosh noirq test")
@@ -746,8 +746,9 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         raise ValueError("--phosh-idle-loop requires --defer-wifi and the Phosh IRQ timer test")
     if phosh_irq_timer and (not phosh_noirq or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-irq-timer requires --defer-wifi and the Phosh noirq test")
-    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer or not defer_wifi or boot_wifi):
-        raise ValueError("--phosh-callbacks requires --defer-wifi and the immediate Phosh noirq test")
+    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer != phosh_idle_loop or phosh_power_wake or
+                            not defer_wifi or boot_wifi):
+        raise ValueError("--phosh-callbacks requires --defer-wifi and immediate resume or a single timer idle loop")
     if phosh_noirq and (not phosh_late or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-noirq requires --defer-wifi and the Phosh late PM test")
     if phosh_late and (not phosh_devpm or not defer_wifi or boot_wifi):
@@ -900,6 +901,8 @@ if __name__ == "__main__":
                          help="USB-only timer check with device IRQs masked (requires --defer-wifi)")
     profile.add_argument("--phosh-idle-loop", action="store_true",
                          help="USB-only Phosh idle loop with a timer wake (requires --defer-wifi)")
+    profile.add_argument("--phosh-callbacks-idle", action="store_true",
+                         help="USB-only Phosh noirq callbacks with one timer idle loop (requires --defer-wifi)")
     profile.add_argument("--phosh-power-wake", action="store_true",
                          help="USB-only Phosh Power wake with a timer fallback (requires --defer-wifi)")
     profile.add_argument("--phosh-idle-cycles", action="store_true",
@@ -1022,6 +1025,11 @@ if __name__ == "__main__":
         if not args.defer_wifi:
             parser.error("--phosh-power-wake requires --defer-wifi")
         args.phosh_idle_loop = True
+    if args.phosh_callbacks_idle:
+        if not args.defer_wifi:
+            parser.error("--phosh-callbacks-idle requires --defer-wifi")
+        args.phosh_callbacks = True
+        args.phosh_idle_loop = True
     if args.phosh_idle_loop:
         if not args.defer_wifi:
             parser.error("--phosh-idle-loop requires --defer-wifi")
@@ -1066,8 +1074,9 @@ if __name__ == "__main__":
     if args.defer_wifi and not args.wlan_client:
         parser.error("--defer-wifi requires --wlan-client, --wlan-keys, --phosh-freezer, "
                      "--phosh-scsi, --phosh-prepare, --phosh-devpm, --phosh-late, --phosh-noirq, "
-                     "--phosh-callbacks, --phosh-irq-timer, --phosh-idle-loop, --phosh-power-wake, --phosh-idle-cycles, "
-                     "--phosh-thaw-pcie, --phosh-thaw-wifi, --phosh-wifi-resume, --phosh-wifi-cycles "
+                     "--phosh-callbacks, --phosh-irq-timer, --phosh-idle-loop, --phosh-callbacks-idle, "
+                     "--phosh-power-wake, --phosh-idle-cycles, --phosh-thaw-pcie, --phosh-thaw-wifi, "
+                     "--phosh-wifi-resume, --phosh-wifi-cycles, "
                      "--phosh-wifi-endurance or --phosh-wifi-unplugged")
     if args.wlan_msi_preflight:
         args.wlan_transport = True

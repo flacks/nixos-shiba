@@ -210,6 +210,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   [wired test](docs/phosh.md#driver-callbacks-with-interrupts-suspended)
   ran six suspend and eight resume callbacks with Wi-Fi off. The
   touchscreen and USB port controller both worked after resume.
+  Two fresh boots also passed a [timed idle wake with these callbacks](docs/phosh.md#timer-wake-with-driver-callbacks).
+  The primary timer woke the idle loop in about 208 ms on both boots.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

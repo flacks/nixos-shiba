@@ -181,7 +181,9 @@
 +	    shiba_dpm.noirq_calls || shiba_dpm.restore_calls ||
 +#endif
 +	    shiba_dpm.masked != shiba_dpm.irqs ||
-@@ -2711,0 +2872,3 @@
+@@ -2711 +2871,4 @@
+-#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
++#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
 +#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
 +	pr_info("shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n");
 +#endif

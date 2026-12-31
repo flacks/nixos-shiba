@@ -24,6 +24,10 @@ CALLBACKS = ("exynos-pmu/15460000.system-controller", "exynos5-hsi2c/10cb0000.i2
              *("simple-pm-bus/" + name for name in BUSES))
 REPORT = "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
 COUNTS = "PM: shiba-dpm: noirq=425 restored=425 suspend_noirq=6 resume_noirq=8\n"
+TIMER = "PM: shiba-dpm: timer_ms=200 fired_us=201000 completed_us=201050 still_masked=14\n"
+IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=14\n"
+IRQS = "PM: shiba-dpm: irqs=14 masked=14 unmasked=14\n"
+IDLE_REPORT = TIMER + IDLE + REPORT + COUNTS + IRQS
 
 # Keep the runner's control flow and EXIT trap. Only map its filesystem roots
 # and simulated uid. The child inherits no shell functions or host PATH.
@@ -344,14 +348,15 @@ def prior_wakes(number, power, mode):
 
 
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False,
-         irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
+         callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
          observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, override=None):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
     power_wake = power_wake or idle_cycles
-    idle_loop = idle_loop or power_wake
+    callbacks = callbacks or callbacks_idle
+    idle_loop = idle_loop or power_wake or callbacks_idle
     irq_timer = irq_timer or idle_loop
     noirq = noirq or irq_timer or callbacks
     late = late or noirq
@@ -551,7 +556,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         if mode == "extra-bus":
             (platform / "drivers/simple-pm-bus/other").symlink_to(dev)
         files["kernel-log"] = REPORT if mode == "stale-callbacks" else "PM: unrelated message\n"
-        files["reports"] = REPORT + COUNTS
+        files["reports"] = IDLE_REPORT if callbacks_idle else REPORT + COUNTS
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -665,7 +670,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         inventory(root, mode)
     args = (["--wifi-resume-power"] if wifi_resume_power else ["--wifi-resume"] if wifi_resume
             else ["--thaw-wifi"] if thaw_wifi else ["--thaw-pcie"] if thaw_pcie
-            else ["--idle-cycles"] if idle_cycles
+            else ["--idle-cycles"] if idle_cycles else ["--callbacks-idle"] if callbacks_idle
             else ["--power-wake"] if power_wake else ["--idle-loop"] if idle_loop
             else ["--irq-timer"] if irq_timer else ["--callbacks"] if callbacks else ["--noirq"] if noirq
             else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
@@ -684,6 +689,10 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             args[1] = mode.removeprefix("invalid-number-")
     if mode == "round-on-resume":
         args = ["--wifi-cycles", "1"]
+    if mode == "callbacks-on-idle":
+        args = ["--callbacks"]
+    if mode == "idle-on-callbacks":
+        args = ["--callbacks-idle"]
     if mode == "mixed":
         args.append("--scsi")
     if mode == "mixed-pcie":
@@ -995,13 +1004,28 @@ for bad in (COUNTS, REPORT, REPORT + REPORT + COUNTS, REPORT + COUNTS * 2,
             REPORT.replace("buses=4/4", "buses=3/4") + COUNTS, REPORT.replace("buses=4/4", "buses=4/3") + COUNTS,
             REPORT + COUNTS.replace("suspend_noirq=6", "suspend_noirq=2"),
             REPORT + COUNTS.replace("resume_noirq=8", "resume_noirq=4")):
+    for idle in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-callbacks", Path(tmp), callbacks=True, callbacks_idle=idle,
+                 override={"reports": TIMER + IDLE + bad + IRQS if idle else bad})
+with tempfile.TemporaryDirectory() as tmp:
+    test("bad-callbacks", Path(tmp), callbacks=True, override={"reports": IDLE_REPORT})
+for old, new in ((TIMER, ""), (IDLE, ""), (IRQS, ""), (TIMER, TIMER * 2), (IDLE, IDLE * 2), (IRQS, IRQS * 2),
+                 (TIMER + IDLE, IDLE + TIMER), ("timer_ms=200", "timer_ms=100"), ("idle_ms=200", "idle_ms=300"),
+                 ("201000", "199999"), ("201050", "200999"), ("201050", "500000"), ("204000", "199999"),
+                 ("204050", "203999"), ("204050", "420000"), ("204050", "204050x"), ("entered=1", "entered=0"),
+                 ("fallback=0", "fallback=1"), ("still_masked=14", "still_masked=13"),
+                 ("fallback=0 masked=14", "fallback=0 masked=13"),
+                 ("irqs=14", "irqs=13"), ("unmasked=14", "unmasked=13"), (REPORT, "PM: shiba-dpm: power_irq=34\n" + REPORT)):
     with tempfile.TemporaryDirectory() as tmp:
-        test("bad-callbacks", Path(tmp), callbacks=True, override={"reports": bad})
+        test("bad-callbacks", Path(tmp), callbacks_idle=True, override={"reports": IDLE_REPORT.replace(old, new)})
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
                        ("noirq", prepare_only + devpm_only + late_only + noirq_only + pre_timer),
-                       ("callbacks", prepare_only + devpm_only + late_only + noirq_only + pre_timer + callbacks_only),
+                       ("callbacks", prepare_only + devpm_only + late_only + noirq_only + pre_timer + callbacks_only
+                        + ("idle-on-callbacks",)),
+                       ("callbacks_idle", early + pre_power + callbacks_only + ("callbacks-on-idle",)),
                        ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only + pre_idle),
                        ("idle_loop", early + pre_power), ("power_wake", early + power_only + pre_cycles),
                        ("idle_cycles", early + power_only + cycles_only + pre_pcie),
@@ -1009,10 +1033,10 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("thaw_wifi", early + power_only + cycles_only + pcie_guards + wifi_only + handoff + pre_resume),
                        ("wifi_resume", early + power_only + cycles_only + resume_only + handoff + ("first-key",)),
                        ("wifi_resume_power", early + power_only + cycles_only + resume_only + handoff + physical_only)):
-    unexpected = () if profile == "callbacks" else ("unexpected-callbacks-config", "unexpected-callbacks-tag")
+    unexpected = () if profile in ("callbacks", "callbacks_idle") else ("unexpected-callbacks-config", "unexpected-callbacks-tag")
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified nineteen profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified twenty profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
