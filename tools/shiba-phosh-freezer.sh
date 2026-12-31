@@ -10,6 +10,7 @@ prepare=0
 devpm=0
 late=0
 noirq=0
+callbacks=0
 irq_timer=0
 idle_loop=0
 power_wake=0
@@ -56,7 +57,9 @@ if (($#)); then
         --power-wake) power_wake=1 ;&
         --idle-loop) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
-        --noirq) noirq=1 ;&
+        --callbacks|--noirq)
+            if [[ $1 == --callbacks ]]; then callbacks=1; fi
+            noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
         --prepare) prepare=1 ;&
@@ -104,6 +107,13 @@ if ((noirq)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_NOIRQ_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_NOIRQ_TEST=y ]]
 elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_noirq(=|$)' >/dev/null ||
      grep -q '^CONFIG_SHIBA_PHOSH_NOIRQ_TEST=' <<<"$config"; then
+    exit 1
+fi
+if ((callbacks)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_callbacks(=|$)') == shiba.phosh_callbacks=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_callbacks(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=' <<<"$config"; then
     exit 1
 fi
 if ((irq_timer)); then
@@ -331,6 +341,38 @@ unplugged_link() {
     (( (16#${BASH_REMATCH[1]} & 0x43) == 0 ))
     [[ $(<"$tcpc/status") == "$status" && $(<"$tcpc/link") == "$sample" ]]
 }
+callback_inventory() {
+    local base=/sys/bus/platform item dev count=0
+    # Both directions of each binding must match, including the two USI parents.
+    for item in "$base"/drivers/{exynos-pmu,exynos5-hsi2c,exynos-usi,simple-pm-bus}/*; do
+        [[ -L $item && ${item##*/} != module ]] || continue
+        dev=$base/devices/${item##*/}
+        [[ $item -ef $dev && $dev/driver -ef ${item%/*} ]]
+        case ${item#"$base"/drivers/} in
+            exynos-pmu/15460000.system-controller|exynos5-hsi2c/10cb0000.i2c|\
+            exynos-usi/10cb00c0.usi|exynos-usi/111d00c0.usi) ;;
+            simple-pm-bus/amba|simple-pm-bus/odm|simple-pm-bus/shiba-ufs-handoff|simple-pm-bus/shiba-usb-handoff)
+                [[ $(<"$dev/driver_override") == '(null)' && $(<"$dev/power/runtime_status") == unsupported ]] ;;
+            *) return 1 ;;
+        esac
+        ((++count))
+    done
+    ((count == 8))
+}
+callback_report() {
+    dmesg --kernel --notime --color=never | awk -v expected="$1" '
+        /shiba-callbacks:/ {
+            reports++
+            if ($0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
+        }
+        /shiba-dpm: noirq=/ {
+            counts++
+            split($3, n, "=")
+            if (n[2] !~ /^[1-9][0-9]*$/ ||
+                $0 != "PM: shiba-dpm: noirq=" n[2] " restored=" n[2] " suspend_noirq=6 resume_noirq=8") bad=1
+        }
+        END {exit bad || reports!=expected || counts!=expected}'
+}
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb
     local controllers=(/sys/class/udc/*)
@@ -339,6 +381,7 @@ devpm_link() {
         [[ $(<"$udc/state") == configured && $(<"$udc/current_speed") == high-speed ]]
     fi
     if ((noirq)); then
+        if ((callbacks)); then callback_inventory; fi
         local links=(/sys/bus/i2c/drivers/shiba-tcpm/*-0025/link)
         local sample irq ready='^armed irq=([1-9][0-9]*) enabled=1 threads=0 cc=0 power=0 errors=0 faulted=0$'
         [[ ${#links[@]} == 1 && -r ${links[0]} ]]
@@ -409,6 +452,7 @@ if ((power_wake)); then
     power_key
 fi
 guard
+if ((callbacks)); then callback_report 0; fi
 if ((scsi)); then
     scsi_inventory
 fi
@@ -517,6 +561,7 @@ run_cycle() {
         # The watchdog preflight can take several seconds. Check again now.
         devpm_link
     fi
+    if ((callbacks)); then callback_report 0; fi
     if ((power_wake)); then
         power_key
         panel_mode 0
@@ -567,6 +612,7 @@ run_cycle() {
     if ((devpm)); then
         devpm_link
     fi
+    if ((callbacks)); then callback_report 1; fi
     if ((scsi)); then
         scsi_inventory
     fi

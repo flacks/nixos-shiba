@@ -18,6 +18,12 @@ DWC3_PM = "sys/bus/platform/devices/11210000.usb/power/runtime_status"
 MANAGING = "managing irq=42 enabled=1 threads=2 cc=1 power=1 errors=0 faulted=0\n"
 UNPLUGGED = "cc=0x10 power=0x08 detect=1 present=0\n"
 SWITCH_OFF = "switch=0x00 role=0x0a bc_ctrl=0x81 bc_status=0x00\n"
+BUSES = ("amba", "odm", "shiba-ufs-handoff", "shiba-usb-handoff")
+CALLBACKS = ("exynos-pmu/15460000.system-controller", "exynos5-hsi2c/10cb0000.i2c",
+             "exynos-usi/10cb00c0.usi", "exynos-usi/111d00c0.usi",
+             *("simple-pm-bus/" + name for name in BUSES))
+REPORT = "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
+COUNTS = "PM: shiba-dpm: noirq=425 restored=425 suspend_noirq=6 resume_noirq=8\n"
 
 # Keep the runner's control flow and EXIT trap. Only map its filesystem roots
 # and simulated uid. The child inherits no shell functions or host PATH.
@@ -128,6 +134,8 @@ sync() {
     if [[ $MODE == low-at-trigger ]]; then echo 56 >"$wd/timeleft"; fi
     if [[ $MODE == stale-at-trigger ]]; then echo 'shiba-wlan-host 13120000.pcie: phosh idle cycle=2 begin' >>kernel-log; fi
     if [[ $MODE == idle-at-trigger ]]; then echo 0 >"$port/ram_idle"; fi
+    if [[ $MODE == callbacks-at-trigger ]]; then cat reports >>kernel-log; fi
+    if [[ $MODE == unbind-at-trigger ]]; then rm ./sys/bus/platform/devices/10cb0000.i2c/driver; fi
     if [[ $MODE == async-at-trigger ]]; then echo 1 >./sys/power/pm_async; fi
     if [[ $MODE == detached-at-trigger ]]; then echo default >./sys/class/udc/11210000.usb/state; fi
     if [[ $MODE == alert-at-trigger ]]; then echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link; fi
@@ -227,6 +235,7 @@ printf() {
     if [[ $1 == 'freeze\n' || $1 == 'freeze-%d\n' ]]; then
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
+        if ((callbacks)); then cat reports >>kernel-log; fi
         if [[ $1 == 'freeze-%d\n' ]]; then
             echo "$2" >>cycles
             if ((wifi_resume)); then model_wake "$2"; fi
@@ -249,6 +258,9 @@ printf() {
             speed-after) echo full-speed >./sys/class/udc/11210000.usb/current_speed ;;
             extra-after) ln -s 11210000.usb ./sys/class/udc/extra ;;
             alert-after) echo managing >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
+            unbind-after) rm ./sys/bus/platform/drivers/exynos-usi/111d00c0.usi ;;
+            override-after) echo other >./sys/bus/platform/devices/shiba-ufs-handoff/driver_override ;;
+            runtime-after) echo active >./sys/bus/platform/devices/shiba-usb-handoff/power/runtime_status ;;
             first-reattached) echo configured >./sys/class/udc/11210000.usb/state ;;
             first-cc-event)
                 echo 'managing irq=42 enabled=1 threads=2 cc=2 power=1 errors=0 faulted=0' >./sys/bus/i2c/drivers/shiba-tcpm/1-0025/link ;;
@@ -331,7 +343,7 @@ def prior_wakes(number, power, mode):
     return "".join(line + "\n" for line in log)
 
 
-def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
+def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False,
          irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
          observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, override=None):
@@ -341,7 +353,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     power_wake = power_wake or idle_cycles
     idle_loop = idle_loop or power_wake
     irq_timer = irq_timer or idle_loop
-    noirq = noirq or irq_timer
+    noirq = noirq or irq_timer or callbacks
     late = late or noirq
     devpm = devpm or late
     prepare = prepare or devpm
@@ -408,6 +420,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_noirq=0" if mode == "wrong-noirq-tag" else " shiba.phosh_noirq=1"
     if mode == "duplicate-noirq-tag":
         cmd += " shiba.phosh_noirq=1"
+    if callbacks and mode != "missing-callbacks-config" or mode == "unexpected-callbacks-config":
+        config.append("SHIBA_PHOSH_CALLBACKS_TEST")
+    if mode == "duplicate-callbacks-config":
+        config.append("SHIBA_PHOSH_CALLBACKS_TEST")
+    if callbacks and mode != "missing-callbacks-tag" or mode == "unexpected-callbacks-tag":
+        cmd += " shiba.phosh_callbacks=0" if mode == "wrong-callbacks-tag" else " shiba.phosh_callbacks=1"
+    if mode == "duplicate-callbacks-tag":
+        cmd += " shiba.phosh_callbacks=1"
     if irq_timer and mode != "missing-timer-config" or mode == "unexpected-timer-config":
         config.append("SHIBA_PHOSH_IRQ_TIMER_TEST")
     if mode == "duplicate-timer-config":
@@ -511,6 +531,27 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["proc/config.gz"] += "CONFIG_LOG_BUF_SHIFT=22\n"
     if mode == "wrong-wifi-config":
         files["proc/config.gz"] = files["proc/config.gz"].replace("THAW_WIFI_TEST=y", "THAW_WIFI_TEST=m")
+    if callbacks:
+        if mode == "wrong-callbacks-config":
+            files["proc/config.gz"] = files["proc/config.gz"].replace("CALLBACKS_TEST=y", "CALLBACKS_TEST=m")
+        platform = root / "sys/bus/platform"
+        for binding in CALLBACKS:
+            target = platform / "drivers" / binding
+            dev = platform / "devices" / target.name
+            dev.mkdir(parents=True)
+            target.parent.mkdir(exist_ok=True)
+            if mode != "missing-" + target.name:
+                target.symlink_to(dev)
+                (dev / "driver").symlink_to(target.parent)
+            if target.name in BUSES:
+                files[f"sys/bus/platform/devices/{target.name}/driver_override"] = "(null)\n"
+                files[f"sys/bus/platform/devices/{target.name}/power/runtime_status"] = "unsupported\n"
+        if mode == "extra-callback":
+            (platform / "drivers/exynos-usi/other.usi").symlink_to(dev)
+        if mode == "extra-bus":
+            (platform / "drivers/simple-pm-bus/other").symlink_to(dev)
+        files["kernel-log"] = REPORT if mode == "stale-callbacks" else "PM: unrelated message\n"
+        files["reports"] = REPORT + COUNTS
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -626,7 +667,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             else ["--thaw-wifi"] if thaw_wifi else ["--thaw-pcie"] if thaw_pcie
             else ["--idle-cycles"] if idle_cycles
             else ["--power-wake"] if power_wake else ["--idle-loop"] if idle_loop
-            else ["--irq-timer"] if irq_timer else ["--noirq"] if noirq
+            else ["--irq-timer"] if irq_timer else ["--callbacks"] if callbacks else ["--noirq"] if noirq
             else ["--late"] if late else ["--devpm"] if devpm else ["--prepare"] if prepare
             else ["--scsi"] if scsi else [])
     if wifi_cycle:
@@ -683,7 +724,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         assert "uptime=" not in proc.stdout
     assert (root / LIMIT).read_text() == "20000\n"
     triggered = mode in ("success", "lost-after", "async-after", "detached-after", "speed-after", "extra-after",
-                         "alert-after")
+                         "alert-after", "unbind-after", "bad-callbacks", "override-after", "runtime-after")
     assert not list((root / "var/tmp").iterdir())
     if mode == "existing-thawed":
         assert (ready / "sentinel").exists()
@@ -736,7 +777,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     if mode == "success":
         expected.extend(["read before", "write after", "read after"])
         assert report in proc.stdout
-    if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger", "counts-at-trigger"):
+    if mode in ("async-at-trigger", "detached-at-trigger", "alert-at-trigger", "counts-at-trigger",
+                "unbind-at-trigger", "callbacks-at-trigger"):
         expected.pop()
     elif not triggered and mode != "failure":
         expected.clear()
@@ -789,6 +831,11 @@ late_only = ("missing-late-tag", "missing-late-config", "duplicate-late-tag", "d
 noirq_only = ("missing-noirq-tag", "missing-noirq-config", "duplicate-noirq-tag", "duplicate-noirq-config",
               "wrong-noirq-tag", "missing-alert", "second-alert", "alert", "wrong-alert",
               "alert-at-trigger", "alert-after", "missing-ufs", "second-usb", "shared-usb")
+callbacks_only = ("missing-callbacks-tag", "missing-callbacks-config", "wrong-callbacks-tag",
+                  "wrong-callbacks-config", "duplicate-callbacks-tag", "duplicate-callbacks-config",
+                  "stale-callbacks", "callbacks-at-trigger", "dmesg-error", "extra-callback",
+                  "unbind-at-trigger", "unbind-after", "extra-bus", "override-after", "runtime-after",
+                  *("missing-" + Path(item).name for item in CALLBACKS))
 timer_only = ("missing-timer-tag", "missing-timer-config", "duplicate-timer-tag", "duplicate-timer-config",
               "wrong-timer-tag")
 idle_only = ("missing-idle-tag", "missing-idle-config", "duplicate-idle-tag", "duplicate-idle-config",
@@ -938,10 +985,23 @@ for path, original, changes in (
             test("bad-detach", Path(tmp), wifi_cycle=1, unplugged=True, observe_reload=True,
                  override={TCPC + "/" + path: original.replace(old, new)})
 
+for bus in BUSES:
+    for field, value in (("driver_override", "simple-pm-bus"), ("power/runtime_status", "suspended")):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-bus", Path(tmp), callbacks=True, override={f"sys/bus/platform/devices/{bus}/{field}": value})
+for bad in (COUNTS, REPORT, REPORT + REPORT + COUNTS, REPORT + COUNTS * 2,
+            REPORT.replace("usi=2", "usi=1") + COUNTS, REPORT.replace("pmu=1/1", "pmu=0/1") + COUNTS,
+            REPORT.replace("i2c=1/1", "i2c=1/0") + COUNTS, REPORT + COUNTS.replace("restored=425", "restored=424"),
+            REPORT.replace("buses=4/4", "buses=3/4") + COUNTS, REPORT.replace("buses=4/4", "buses=4/3") + COUNTS,
+            REPORT + COUNTS.replace("suspend_noirq=6", "suspend_noirq=2"),
+            REPORT + COUNTS.replace("resume_noirq=8", "resume_noirq=4")):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-callbacks", Path(tmp), callbacks=True, override={"reports": bad})
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
                        ("noirq", prepare_only + devpm_only + late_only + noirq_only + pre_timer),
+                       ("callbacks", prepare_only + devpm_only + late_only + noirq_only + pre_timer + callbacks_only),
                        ("irq_timer", prepare_only + devpm_only + late_only + noirq_only + timer_only + pre_idle),
                        ("idle_loop", early + pre_power), ("power_wake", early + power_only + pre_cycles),
                        ("idle_cycles", early + power_only + cycles_only + pre_pcie),
@@ -949,9 +1009,10 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("thaw_wifi", early + power_only + cycles_only + pcie_guards + wifi_only + handoff + pre_resume),
                        ("wifi_resume", early + power_only + cycles_only + resume_only + handoff + ("first-key",)),
                        ("wifi_resume_power", early + power_only + cycles_only + resume_only + handoff + physical_only)):
+    unexpected = () if profile == "callbacks" else ("unexpected-callbacks-config", "unexpected-callbacks-tag")
     for mode in ("ordinary", "failure", "success", "missing-config", "missing-tag", "duplicate-tag",
                  "extra", "offline", "bound", "missing-sd", "wrong-wlun", "cache", "manage", "mismatch",
-                 "lost-after", *cases):
+                 "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified eighteen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified nineteen profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

@@ -901,6 +901,92 @@ and all 36 saved boot ranges matched the baseline. System sleep,
 wake events during the noirq pass and sleep current remain untested
 on this profile.
 
+### Driver callbacks with interrupts suspended
+
+Use this wired USB image to run the driver callbacks that the preceding
+test skips. It reverses the transition immediately. Keep both USB-Cereal
+leads connected, start with Wi-Fi off and leave the phone locked.
+The test keeps the storage and USB controllers powered. It never enters
+firmware sleep or enables system suspend.
+
+Before masking interrupts, the kernel checks which drivers would run.
+It requires the Exynos PMU, the Zuma I²C controller and its USI parent,
+the USI controller for the touchscreen and four transparent buses.
+It rejects other callbacks, including wrappers supplied by a subsystem
+or power domain. The PMU records when suspend is in progress. The Zuma
+I²C driver leaves its inherited clocks alone. Both USI controllers
+restore their protocol on resume.
+
+The four buses bind to the `simple-pm-bus` platform driver. On a
+transparent bus both callbacks return immediately. Check that the first
+compatible string describes a transparent bus and that the driver has no
+private data. Repeat the data check at dispatch. A managed bus could
+otherwise change clocks while storage or USB was still in use.
+
+Use the same private inputs and recovery image as for the interrupt test.
+
+```bash
+set -euo pipefail
+umask 077
+python3 -IB tests/phosh-callbacks.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshCallbacksKernel")
+rd=$(nix build --impure --no-link --print-out-paths --expr "$profile.stableRootRamdisk")
+python3 -IB tests/handheld-image.py --phosh-callbacks "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-callbacks --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-callbacks.img"
+```
+
+After the temporary USB boot, verify the kernel identity and run once.
+Keep the serial capture from the start of boot through the watchdog
+reload so the replay can compare the USI registers at boot and resume.
+
+```bash
+"${phone[@]}" 'sh -s -- --stable' < tools/shiba-handheld-check.sh
+"${phone[@]}" 'bash -s -- --callbacks' < tools/shiba-phosh-freezer.sh
+python3 -IB tests/phosh-freezer.py --callbacks "$capture"
+```
+
+Require six suspend calls and eight resume calls. The four buses, the PMU
+and I²C must run once in each direction. Each USI instance must run once
+on resume. Check that the USB port controller still responds over I²C
+and that the USB connection survived before rebooting to B.
+
+#### Callback results on December 31
+
+The initial image stopped before masking interrupts when the UFS
+handoff bus exposed a callback. It resumed all 709 devices. The revised
+image checked all four transparent buses before entering the noirq phase.
+
+Two fresh USB boots of the revised image each ran six suspend and
+eight resume callbacks. Both USI controllers reported the same control
+and option values at boot and resume. The serial capture and kernel
+log agreed on both boots.
+
+| Boot | Prepared / completed | Direct completions | Noirq entries / restored | IRQs masked / restored |
+| --- | ---: | ---: | ---: | ---: |
+| First | 708 / 708 | 283 | 425 / 425 | 14 / 14 |
+| Repeat | 710 / 710 | 285 | 425 / 425 | 14 / 14 |
+
+All seven SCSI units resumed each time. No UFS commands ran during
+either freeze. The direct reads, post-thaw writes and watchdog reloads
+passed. The USB port controller returned the same readings over I²C
+before and after each cycle. USB stayed enumerated and each 1 MiB
+round trip matched.
+
+Phosh and the keyboard kept their original processes. A physical tap
+after the first cycle produced a Goodix interrupt, contact and release.
+The lock screen was visible and the lock timer continued advancing.
+The repeat ran unattended. On both returns to B the disk unlocked
+automatically, Wi-Fi passed DNS and HTTPS, and the slot records and 36
+boot ranges matched. Both cycles reversed immediately. Testing a timed
+idle interval with these callbacks and measuring battery drain remain
+separate steps.
+
 ### Timer delivery with device interrupts suspended
 
 Use this temporary USB profile after the immediate noirq test passes.
@@ -909,8 +995,8 @@ before Linux restores device interrupts. The CPU timer keeps running.
 System sleep, driver noirq callbacks and Wi-Fi stay disabled.
 
 Use the same private inputs, host tests and fresh USB connection as for
-the preceding test. Leave both USB-Cereal leads attached. Build and
-check the timer image separately.
+the [interrupt test](#suspending-device-interrupts). Leave both USB-Cereal
+leads attached. Build and check the timer image separately.
 
 ```bash
 set -euo pipefail

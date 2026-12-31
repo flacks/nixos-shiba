@@ -205,8 +205,12 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   to IPv4 was 16.58 seconds after the kernel returned to userspace.
   On battery, [three timer wakes with USB unplugged](docs/phosh.md#three-timer-wakes-on-battery)
   restored IPv4 in 16.35–16.46 seconds and passed DNS and HTTPS each time.
-  The USB controller and storage stay powered during these tests, which
-  skip driver noirq callbacks. B still disables system suspend.
+  The USB controller and storage stay powered during these Wi-Fi tests,
+  which skip driver noirq callbacks. A separate
+  [wired test](docs/phosh.md#driver-callbacks-with-interrupts-suspended)
+  ran six suspend and eight resume callbacks with Wi-Fi off. The
+  touchscreen and USB port controller both worked after resume.
+  B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests
   fastboot over SSH, boots the verified image and checks that the installed

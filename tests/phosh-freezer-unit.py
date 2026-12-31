@@ -79,6 +79,16 @@ IRQS = "PM: shiba-dpm: irqs=11 masked=11 unmasked=11"
 NOIRQ = [BANNER, LATE[1] + " " + NOIRQ_FLAG] + LATE[2:]
 NOIRQ.insert(NOIRQ.index(DIRECT), DEVICES)
 NOIRQ.insert(NOIRQ.index(DIRECT), IRQS)
+CALLBACKS_FLAG = "shiba.phosh_callbacks=1"
+CALLBACKS_REPORT = "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4"
+CALLBACKS_DEVICES = "PM: shiba-dpm: noirq=270 restored=270 suspend_noirq=6 resume_noirq=8"
+USI20 = "exynos-usi 111d00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+USI11 = "exynos-usi 10cb00c0.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+CALLBACKS = [BANNER, NOIRQ[1] + " " + CALLBACKS_FLAG, USI20, USI11] + NOIRQ[2:]
+at = CALLBACKS.index(SUSPEND) + 1
+CALLBACKS[at:at] = [USI11, USI20]
+at = CALLBACKS.index(DEVICES)
+CALLBACKS[at:at + 1] = [CALLBACKS_REPORT, CALLBACKS_DEVICES]
 TIMER_FLAG = "shiba.phosh_irq_timer=1"
 TIMER = "PM: shiba-dpm: timer_ms=200 fired_us=205000 completed_us=205075 still_masked=11"
 TIMED = [BANNER, NOIRQ[1] + " " + TIMER_FLAG] + NOIRQ[2:]
@@ -257,6 +267,11 @@ assert late_good == dict(devpm_good, dpm_late=272, dpm_early=272, dpm_late_calls
 noirq_good = report(capture(NOIRQ), noirq=True)
 assert noirq_good == dict(late_good, dpm_noirq=270, dpm_restored=270, dpm_suspend_noirq=0,
                           dpm_resume_noirq=0, dpm_irqs=11, dpm_masked=11, dpm_unmasked=11)
+callbacks_good = dict(noirq_good, dpm_suspend_noirq=6, dpm_resume_noirq=8)
+assert report(capture(CALLBACKS), callbacks=True) == callbacks_good
+assert report(capture(NORMAL + ["[  135.000001] " + s for s in CALLBACKS] + NORMAL),
+              callbacks=True) == callbacks_good
+assert report(capture(NOIRQ[:2] + [USI20, USI11] + NOIRQ[2:]), noirq=True) == noirq_good
 timer_good = report(capture(TIMED), irq_timer=True)
 assert timer_good == dict(noirq_good, dpm_timer_ms=200, dpm_fired_us=205000, dpm_completed_us=205075,
                           dpm_still_masked=11)
@@ -412,6 +427,11 @@ profiles = [({}, TEST), (dict(scsi=True), SCSI), (dict(prepare=True), PREPARE),
             (dict(wifi_resume=True), WIFI_RESUME), (dict(wifi_resume_power=True), WIFI_RESUME_POWER),
             (dict(wifi_cycles=True), WIFI_CYCLES), (dict(wifi_cycles_power=True), WIFI_CYCLES_POWER)]
 for profile, run in profiles:
+    reject([BANNER, run[1] + " " + CALLBACKS_FLAG] + run[2:], **profile)
+    reject(run + [CALLBACKS_REPORT], **profile)
+    reject(run + [USI11], **profile)
+    reject(CALLBACKS, **profile)
+    reject(run, callbacks=True)
     for event in (*ACTIVATION, "DHD: starting firmware",
                   "shiba-wlan-host 13120000.pcie: radio cycle=1 irq=1 drained=1 restored=1"):
         reject(run + [event], **profile)
@@ -672,6 +692,32 @@ for limit in ("200000", "499999"):
     assert report(capture(seq), irq_timer=True)["dpm_completed_us"] == int(limit)
 for option in ("", "shiba.phosh_noirq", "shiba.phosh_noirq=0", NOIRQ_FLAG + " " + NOIRQ_FLAG):
     reject([BANNER, NOIRQ[1].replace(NOIRQ_FLAG, option)] + NOIRQ[2:], noirq=True)
+for option in ("", "shiba.phosh_callbacks", "shiba.phosh_callbacks=0", CALLBACKS_FLAG + " " + CALLBACKS_FLAG):
+    reject([BANNER, CALLBACKS[1].replace(CALLBACKS_FLAG, option)] + CALLBACKS[2:], callbacks=True)
+for i, line in enumerate(CALLBACKS):
+    reject(CALLBACKS[:i] + CALLBACKS[i + 1:], callbacks=True)
+    reject(CALLBACKS[:i + 1] + CALLBACKS[i:], callbacks=True)
+    if line in (USI11, USI20):
+        for bad in (USI20 if line == USI11 else USI11, line.replace("CON=0", "CON=1"),
+                    line.replace("00000001", "00000002"), line + " extra"):
+            reject(CALLBACKS[:i] + [bad] + CALLBACKS[i + 1:], callbacks=True)
+for old, new in (("pmu=1/1", "pmu=0/1"), ("i2c=1/1", "i2c=1/0"), ("usi=2", "usi=1"),
+                 ("PM: shiba-callbacks:", "shiba-callbacks:"), ("usi=2", "usi=2 extra"),
+                 (" buses=4/4", ""), ("buses=4/4", "buses=3/4"), ("buses=4/4", "buses=4/3"),
+                 ("suspend_noirq=6", "suspend_noirq=0"), ("resume_noirq=8", "resume_noirq=7"),
+                 ("suspend_noirq=6 resume_noirq=8", "suspend_noirq=2 resume_noirq=4"),
+                 ("resume_noirq=8", "resume_noirq=08"), (CALLBACKS_DEVICES, DEVICES)):
+    reject([s.replace(old, new) for s in CALLBACKS], callbacks=True)
+at = CALLBACKS.index(CALLBACKS_DEVICES)
+reject(CALLBACKS[:at] + ["interrupted"] + CALLBACKS[at:], callbacks=True)
+for boundary in (SUSPEND, CALLBACKS_REPORT, FREEZE[-1]):
+    moved = CALLBACKS.copy()
+    moved.pop(moved.index(SUSPEND) + 1)
+    moved.insert(moved.index(boundary), USI11)
+    reject(moved, callbacks=True)
+reject(CALLBACKS + [FREEZE[0]], callbacks=True)
+reject(CALLBACKS + ["shiba-callbacks: rejected"], callbacks=True)
+reject(CALLBACKS, callbacks=True, irq_timer=True)
 for old, new in (("270", "272"), ("270", "0270"), ("270", PRIVATE), ("restored=270", "restored=269"),
                  ("suspend_noirq=0", "suspend_noirq=1"), ("resume_noirq=0", "resume_noirq=1"),
                  ("11", "2"), ("11", "65536"), ("11", "011"), ("irqs=11", "irqs=10"),
@@ -739,6 +785,12 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(DEVPM), ["--devpm"], devpm_good),
             (capture(LATE), ["--late"], late_good),
             (capture(NOIRQ), ["--noirq"], noirq_good),
+            (capture(CALLBACKS), ["--callbacks"], callbacks_good),
+            (capture(CALLBACKS), ["--callbacks", "--noirq"], None),
+            (capture(CALLBACKS), ["--call"], None),
+            (capture(CALLBACKS), ["--noirq"], None),
+            (capture(NOIRQ), ["--callbacks"], None),
+            (capture([s.replace("usi=2", PRIVATE) for s in CALLBACKS]), ["--callbacks"], None),
             (capture(TIMED), ["--irq-timer"], timer_good),
             (capture(LOOP), ["--idle-loop"], idle_good),
             (capture(POWER), ["--power-wake"], power_good),

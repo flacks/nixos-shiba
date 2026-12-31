@@ -13,7 +13,7 @@ import tempfile
 wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance", "--phosh-wifi-unplugged")
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
-            "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
+            "--phosh-callbacks", "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
             "--phosh-thaw-pcie", "--phosh-thaw-wifi", *wifi_trials,
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
@@ -35,7 +35,8 @@ phosh_idle_cycles = mode == "--phosh-idle-cycles" or phosh_thaw_pcie or phosh_wi
 phosh_power_wake = mode == "--phosh-power-wake" or phosh_idle_cycles
 phosh_idle_loop = mode == "--phosh-idle-loop" or phosh_power_wake
 phosh_irq_timer = mode == "--phosh-irq-timer" or phosh_idle_loop
-phosh_noirq = mode == "--phosh-noirq" or phosh_irq_timer
+phosh_callbacks = mode == "--phosh-callbacks"
+phosh_noirq = mode == "--phosh-noirq" or phosh_callbacks or phosh_irq_timer
 phosh_late = mode == "--phosh-late" or phosh_noirq
 phosh_devpm = mode == "--phosh-devpm" or phosh_late
 phosh_prepare = mode == "--phosh-prepare" or phosh_devpm
@@ -74,7 +75,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
         cmd.append(profile)
     if defer_wifi is None:
         defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
-                                 "--phosh-devpm", "--phosh-late", "--phosh-noirq", "--phosh-irq-timer",
+                                 "--phosh-devpm", "--phosh-late", "--phosh-noirq", "--phosh-callbacks", "--phosh-irq-timer",
                                  "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
                                  "--phosh-thaw-pcie", "--phosh-thaw-wifi", *wifi_trials)
     if defer_wifi:
@@ -129,6 +130,11 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-noirq", defer_wifi=False, boot_wifi=True)
         for other in ("--phosh-late", "--phosh-devpm", "--phosh-prepare", "--phosh-scsi", "--phosh-freezer", "--wlan-keys"):
             pack(dest, "not allowed with argument", profile="--phosh-noirq", extra=(other,))
+        pack(dest, "--phosh-callbacks requires --defer-wifi", profile="--phosh-callbacks", defer_wifi=False)
+        pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-callbacks", defer_wifi=False, boot_wifi=True)
+        for other in ("--phosh-noirq", "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake",
+                      "--phosh-idle-cycles", "--phosh-thaw-pcie", "--phosh-thaw-wifi", "--wlan-keys", *wifi_trials):
+            pack(dest, "not allowed with argument", profile="--phosh-callbacks", extra=(other,))
         pack(dest, "--phosh-irq-timer requires --defer-wifi", profile="--phosh-irq-timer", defer_wifi=False)
         pack(dest, "--boot-wifi requires --wlan-keys", profile="--phosh-irq-timer", defer_wifi=False, boot_wifi=True)
         for other in ("--phosh-noirq", "--phosh-late", "--phosh-devpm", "--phosh-prepare", "--phosh-scsi",
@@ -220,6 +226,26 @@ with tempfile.TemporaryDirectory() as tmp:
         (altered / "kernelrelease").write_text("unverified-release\n")
         pack(dest, "Unexpected v4 kernel release", kernel=altered)
         shutil.copyfile(kernel / "kernelrelease", altered / "kernelrelease")
+        callbacks = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
+        if profile_name in ("--phosh-callbacks", "--phosh-noirq"):
+            setting = "CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n"
+            assert config.splitlines(keepends=True).count(setting) == int(phosh_callbacks)
+            for value in ("n", "m", "y "):
+                wrong = config.replace(setting, "") + setting.replace("=y", "=" + value)
+                (altered / "config").write_text(wrong)
+                pack(dest, "Unexpected v4 settings", kernel=altered)
+            # Switching both external config and log string must still fail
+            # the comparison with the config compiled into the image.
+            other = "--phosh-noirq" if phosh_callbacks else "--phosh-callbacks"
+            (altered / "config").write_text(config.replace(setting, "") if phosh_callbacks else config + setting)
+            pack(dest, "Unexpected Phosh noirq callback observation", kernel=altered, profile=other)
+            image = (kernel / "Image").read_bytes()
+            image = image.replace(callbacks, b"X" * len(callbacks)) if phosh_callbacks else image + callbacks
+            (altered / "Image").write_bytes(image)
+            (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+            pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
+            for name in ("config", "Image", "Image.sha256"):
+                shutil.copyfile(kernel / name, altered / name)
         if phosh_wifi_resume:
             # The profiles share symbols and log strings. Switching the
             # external config alone must fail the embedded config check.
@@ -463,7 +489,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_WLAN_CLIENT_PREFLIGHT", "SHIBA_WLAN_AWAKE_TEST", "PACKET",
                                "SHIBA_WLAN_FREEZER_TEST", "SHIBA_PHOSH_FREEZER_TEST", "SHIBA_UFS_FREEZER_TEST",
                                "SHIBA_PHOSH_SCSI_TEST", "SHIBA_PHOSH_PREPARE_TEST", "SHIBA_PHOSH_DEVPM_TEST",
-                               "SHIBA_PHOSH_LATE_TEST", "SHIBA_PHOSH_NOIRQ_TEST", "SHIBA_PHOSH_IRQ_TIMER_TEST",
+                               "SHIBA_PHOSH_LATE_TEST", "SHIBA_PHOSH_NOIRQ_TEST", "SHIBA_PHOSH_CALLBACKS_TEST",
+                               "SHIBA_PHOSH_IRQ_TIMER_TEST",
                                "SHIBA_PHOSH_IDLE_LOOP_TEST", "SHIBA_PHOSH_POWER_WAKE_TEST",
                                "SHIBA_PHOSH_IDLE_CYCLES_TEST", "SHIBA_PHOSH_THAW_PCIE_TEST",
                                "SHIBA_PHOSH_THAW_WIFI_TEST", "SHIBA_PHOSH_WIFI_RESUME_TEST",
@@ -491,6 +518,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.append("SHIBA_PHOSH_LATE_TEST")
                     if phosh_noirq:
                         options.append("SHIBA_PHOSH_NOIRQ_TEST")
+                    if phosh_callbacks:
+                        options.append("SHIBA_PHOSH_CALLBACKS_TEST")
                     if phosh_irq_timer:
                         options.append("SHIBA_PHOSH_IRQ_TIMER_TEST")
                     if phosh_idle_loop:
@@ -691,6 +720,7 @@ with tempfile.TemporaryDirectory() as tmp:
             markers.append((noirq, "Unexpected Phosh noirq observation"))
             irqs = b"shiba-dpm: irqs=%u masked=%u unmasked=%u\n"
             markers.append((irqs, "Unexpected Phosh IRQ observation"))
+            markers.append((callbacks, "Unexpected Phosh noirq callback observation"))
             timer = b"shiba-dpm: timer_ms=%u fired_us=%u completed_us=%u still_masked=%u\n"
             markers.append((timer, "Unexpected Phosh IRQ timer observation"))
             idle = b"shiba-dpm: idle_ms=%u fired_us=%u returned_us=%u entered=%u fallback=%u masked=%u\n"
@@ -715,6 +745,13 @@ with tempfile.TemporaryDirectory() as tmp:
                     (altered / "Image").write_bytes(image)
                     (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
                     pack(dest, "Unexpected Phosh IRQ timer observation", kernel=altered)
+            if phosh_callbacks:
+                for wrong in (callbacks.replace(b"usi=2", b"usi=1"),
+                              callbacks.replace(b"buses=4/4", b"buses=4/3"), callbacks * 2):
+                    image = (kernel / "Image").read_bytes().replace(callbacks, wrong)
+                    (altered / "Image").write_bytes(image)
+                    (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+                    pack(dest, "Unexpected Phosh noirq callback observation", kernel=altered)
             if phosh_noirq:
                 for wrong in (noirq.replace(b"restored=", b"leftover="), noirq * 2):
                     image = (kernel / "Image").read_bytes().replace(noirq, wrong)
@@ -771,6 +808,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_devpm and marker == cycle) or
                         (phosh_late and marker in (late, direct)) or
                         (phosh_noirq and marker in (noirq, irqs)) or
+                        (phosh_callbacks and marker == callbacks) or
                         (phosh_irq_timer and marker == timer) or
                         (phosh_idle_loop and marker == idle) or
                         (phosh_power_wake and marker == power) or
@@ -903,6 +941,7 @@ with tempfile.TemporaryDirectory() as tmp:
             (b"shiba.phosh_devpm=1", phosh_devpm),
             (b"shiba.phosh_late=1", phosh_late),
             (b"shiba.phosh_noirq=1", phosh_noirq),
+            (b"shiba.phosh_callbacks=1", phosh_callbacks),
             (b"shiba.phosh_irq_timer=1", phosh_irq_timer),
             (b"shiba.phosh_idle_loop=1", phosh_idle_loop),
             (b"shiba.phosh_power_wake=1", phosh_power_wake),

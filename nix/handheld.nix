@@ -236,6 +236,19 @@ rec {
       python3 ${../pkgs/kernel-handheld/verify-phosh-freezer.py} --noirq wlan-keys.config .config
     '';
   });
+  # Reverse immediately after running the checked platform noirq callbacks.
+  stablePhoshCallbacksKernel = stablePhoshNoirqKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-callbacks";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > noirq.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks.patch}
+      bash scripts/config --enable SHIBA_PHOSH_CALLBACKS_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y > callbacks.enabled
+      cmp noirq.enabled callbacks.enabled
+    '';
+  });
   # Bound a single kernel timer wait inside the device IRQ transition.
   stablePhoshIrqTimerKernel = stablePhoshNoirqKernel.overrideAttrs (old: {
     pname = "shiba-phosh-irq-timer";

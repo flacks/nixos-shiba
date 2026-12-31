@@ -204,13 +204,14 @@ def verify_stock(audit):
         raise ValueError("Unexpected v4 factory or device tree")
 
 
-def wifi_cycles_config(config, enabled, endurance=False, unplugged=False):
-    # Normalize only the checked differences from the resume profile.
+def phosh_variant_config(config, *, callbacks, wifi_cycles, endurance, unplugged):
+    # Normalize only the checked differences from noirq and Wi-Fi resume.
     # The embedded kernel must still match the full, original config.
-    if (endurance and unplugged) or ((endurance or unplugged) and not enabled):
+    if (endurance and unplugged) or ((endurance or unplugged) and not wifi_cycles):
         raise ValueError("Unexpected v4 settings for the Phosh Wi-Fi cycle profile")
     lines = config.splitlines(keepends=True)
-    for setting, required in ((b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=", enabled),
+    for setting, required in ((b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=", callbacks),
+                              (b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=", wifi_cycles),
                               (b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=", endurance),
                               (b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=", unplugged)):
         values = [line for line in lines if line.startswith(setting)]
@@ -228,7 +229,8 @@ def wifi_cycles_config(config, enabled, endurance=False, unplugged=False):
 
 def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint_test=False,
                    phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False, phosh_late=False,
-                   phosh_noirq=False, phosh_irq_timer=False, phosh_idle_loop=False, phosh_power_wake=False,
+                   phosh_noirq=False, phosh_callbacks=False, phosh_irq_timer=False, phosh_idle_loop=False,
+                   phosh_power_wake=False,
                    phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False, phosh_wifi_resume=False,
                    phosh_wifi_cycles=False, phosh_wifi_endurance=False, phosh_wifi_unplugged=False,
                    reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
@@ -237,7 +239,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
     config = (kernel / "config").read_bytes()
     checks = runpy.run_path(str(profile))
     base = (kernel / "base.config").read_bytes()
-    checked_config = wifi_cycles_config(config, phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged)
+    checked_config = phosh_variant_config(config, callbacks=phosh_callbacks, wifi_cycles=phosh_wifi_cycles,
+                                          endurance=phosh_wifi_endurance, unplugged=phosh_wifi_unplugged)
     checked_side_keys = side_keys
     if phosh_wifi_cycles and not phosh_wifi_resume:
         raise ValueError("Unexpected v4 settings for the Phosh Wi-Fi cycles test")
@@ -255,6 +258,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected v4 settings for the Phosh idle loop test")
     if phosh_irq_timer and not phosh_noirq:
         raise ValueError("Unexpected v4 settings for the Phosh IRQ timer test")
+    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer):
+        raise ValueError("Unexpected v4 settings for the Phosh noirq callbacks")
     if phosh_noirq and not phosh_late:
         raise ValueError("Unexpected v4 settings for the Phosh noirq test")
     if phosh_late and not phosh_devpm:
@@ -568,6 +573,9 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
             raise ValueError("Unexpected Phosh noirq symbol")
         if phosh_noirq:
             offset(name)
+    callbacks = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
+    if raw.count(b"shiba-callbacks: pmu=") != int(phosh_callbacks) or (phosh_callbacks and callbacks not in raw):
+        raise ValueError("Unexpected Phosh noirq callback observation")
     timer = b"shiba-dpm: timer_ms=%u fired_us=%u completed_us=%u still_masked=%u\n"
     if raw.count(b"shiba-dpm: timer_ms=") != int(phosh_irq_timer) or (phosh_irq_timer and timer not in raw):
         raise ValueError("Unexpected Phosh IRQ timer observation")
@@ -708,7 +716,8 @@ def write_legacy_kernel(stream, raw):
 
 def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, boot_wifi=False, maintenance=False, keymint=False,
              keymint_stage=False, phosh_freezer=False, phosh_scsi=False, phosh_prepare=False, phosh_devpm=False,
-             phosh_late=False, phosh_noirq=False, phosh_irq_timer=False, phosh_idle_loop=False, phosh_power_wake=False,
+             phosh_late=False, phosh_noirq=False, phosh_callbacks=False, phosh_irq_timer=False, phosh_idle_loop=False,
+             phosh_power_wake=False,
              phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False, phosh_wifi_resume=False,
              phosh_wifi_cycles=False, phosh_wifi_endurance=False, phosh_wifi_unplugged=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
@@ -737,6 +746,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         raise ValueError("--phosh-idle-loop requires --defer-wifi and the Phosh IRQ timer test")
     if phosh_irq_timer and (not phosh_noirq or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-irq-timer requires --defer-wifi and the Phosh noirq test")
+    if phosh_callbacks and (not phosh_noirq or phosh_irq_timer or not defer_wifi or boot_wifi):
+        raise ValueError("--phosh-callbacks requires --defer-wifi and the immediate Phosh noirq test")
     if phosh_noirq and (not phosh_late or not defer_wifi or boot_wifi):
         raise ValueError("--phosh-noirq requires --defer-wifi and the Phosh late PM test")
     if phosh_late and (not phosh_devpm or not defer_wifi or boot_wifi):
@@ -767,6 +778,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
     raw = check_embedded(kernel, ramdisk, maintenance=maintenance, keymint=keymint,
                          phosh_freezer=phosh_freezer, phosh_scsi=phosh_scsi, phosh_prepare=phosh_prepare,
                          phosh_devpm=phosh_devpm, phosh_late=phosh_late, phosh_noirq=phosh_noirq,
+                         phosh_callbacks=phosh_callbacks,
                          phosh_irq_timer=phosh_irq_timer, phosh_idle_loop=phosh_idle_loop,
                          phosh_power_wake=phosh_power_wake, phosh_idle_cycles=phosh_idle_cycles,
                          phosh_thaw_pcie=phosh_thaw_pcie, phosh_thaw_wifi=phosh_thaw_wifi,
@@ -816,6 +828,8 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
         cmdline += " shiba.phosh_late=1"
     if phosh_noirq:
         cmdline += " shiba.phosh_noirq=1"
+    if phosh_callbacks:
+        cmdline += " shiba.phosh_callbacks=1"
     if phosh_irq_timer:
         cmdline += " shiba.phosh_irq_timer=1"
     if phosh_idle_loop:
@@ -880,6 +894,8 @@ if __name__ == "__main__":
                          help="USB-only late device suspend and early resume with Phosh (requires --defer-wifi)")
     profile.add_argument("--phosh-noirq", action="store_true",
                          help="USB-only noirq device suspend and resume with Phosh (requires --defer-wifi)")
+    profile.add_argument("--phosh-callbacks", action="store_true",
+                         help="USB-only Phosh noirq callbacks with immediate resume (requires --defer-wifi)")
     profile.add_argument("--phosh-irq-timer", action="store_true",
                          help="USB-only timer check with device IRQs masked (requires --defer-wifi)")
     profile.add_argument("--phosh-idle-loop", action="store_true",
@@ -1014,6 +1030,10 @@ if __name__ == "__main__":
         if not args.defer_wifi:
             parser.error("--phosh-irq-timer requires --defer-wifi")
         args.phosh_noirq = True
+    if args.phosh_callbacks:
+        if not args.defer_wifi:
+            parser.error("--phosh-callbacks requires --defer-wifi")
+        args.phosh_noirq = True
     if args.phosh_noirq:
         if not args.defer_wifi:
             parser.error("--phosh-noirq requires --defer-wifi")
@@ -1046,7 +1066,7 @@ if __name__ == "__main__":
     if args.defer_wifi and not args.wlan_client:
         parser.error("--defer-wifi requires --wlan-client, --wlan-keys, --phosh-freezer, "
                      "--phosh-scsi, --phosh-prepare, --phosh-devpm, --phosh-late, --phosh-noirq, "
-                     "--phosh-irq-timer, --phosh-idle-loop, --phosh-power-wake, --phosh-idle-cycles, "
+                     "--phosh-callbacks, --phosh-irq-timer, --phosh-idle-loop, --phosh-power-wake, --phosh-idle-cycles, "
                      "--phosh-thaw-pcie, --phosh-thaw-wifi, --phosh-wifi-resume, --phosh-wifi-cycles "
                      "--phosh-wifi-endurance or --phosh-wifi-unplugged")
     if args.wlan_msi_preflight:
@@ -1069,6 +1089,7 @@ if __name__ == "__main__":
     options = dict(defer_wifi=args.defer_wifi, boot_wifi=args.boot_wifi, maintenance=args.maintenance, keymint=args.keymint,
                    phosh_freezer=args.phosh_freezer, phosh_scsi=args.phosh_scsi, phosh_prepare=args.phosh_prepare,
                    phosh_devpm=args.phosh_devpm, phosh_late=args.phosh_late, phosh_noirq=args.phosh_noirq,
+                   phosh_callbacks=args.phosh_callbacks,
                    phosh_irq_timer=args.phosh_irq_timer, phosh_idle_loop=args.phosh_idle_loop,
                    phosh_power_wake=args.phosh_power_wake, phosh_idle_cycles=args.phosh_idle_cycles,
                    phosh_thaw_pcie=args.phosh_thaw_pcie, phosh_thaw_wifi=args.phosh_thaw_wifi,

@@ -18,6 +18,7 @@ PREPARE_FLAG = "shiba.phosh_prepare=1"
 DEVPM_FLAG = "shiba.phosh_devpm=1"
 LATE_FLAG = "shiba.phosh_late=1"
 NOIRQ_FLAG = "shiba.phosh_noirq=1"
+CALLBACKS_FLAG = "shiba.phosh_callbacks=1"
 TIMER_FLAG = "shiba.phosh_irq_timer=1"
 IDLE_FLAG = "shiba.phosh_idle_loop=1"
 POWER_FLAG = "shiba.phosh_power_wake=1"
@@ -35,7 +36,10 @@ IDLE_RECORD = re.compile(r"PM: shiba-dpm: idle_ms=200 fired_us=([1-9][0-9]{5}) "
 TIMER_RECORD = re.compile(r"PM: shiba-dpm: timer_ms=200 fired_us=([1-9][0-9]{5}) "
                           r"completed_us=([1-9][0-9]{5}) still_masked=([1-9][0-9]{0,4})")
 NOIRQ_RECORD = re.compile(r"PM: shiba-dpm: noirq=([1-9][0-9]{0,4}) restored=([1-9][0-9]{0,4}) "
-                          r"suspend_noirq=0 resume_noirq=0")
+                          r"suspend_noirq=([0-9]) resume_noirq=([0-9])")
+CALLBACKS_RECORD = "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4"
+USI_RECORDS = [f"exynos-usi {addr}.usi: adapter-only USI CON=00000000 OPTION=00000001 preserved"
+               for addr in ("10cb00c0", "111d00c0")]
 IRQ_RECORD = re.compile(r"PM: shiba-dpm: irqs=([1-9][0-9]{0,4}) masked=([1-9][0-9]{0,4}) "
                         r"unmasked=([1-9][0-9]{0,4})")
 DIRECT_RECORD = re.compile(r"PM: shiba-dpm: direct_restored=(0|[1-9][0-9]{0,4}) sync_preserved=(0|[1-9][0-9]{0,4})")
@@ -98,7 +102,7 @@ FAILURE = re.compile(
     r"\b(?:dhd|wlan|wi-?fi|pcie?|station|DMA|MSI)\b.*\b(?:warn(?:ing)?|timeout|error|failed|failure)\b|"
     r"\bwarn(?:ing)?\b.*\b(?:dhd|wlan|wi-?fi|pcie?|station|DMA|MSI)\b|"
     r"(?:link transition|link cleanup|PCI (?:host )?cleanup|channel 1 shutdown) failed", re.I)
-FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|"
+FREEZER = re.compile(r"phosh freezer |phosh idle cycle|shiba-ufs: |shiba-dpm:|shiba-cl0:|shiba-callbacks:|"
                      r"Freezing (?:user space|remaining freezable)|"
                      r"OOM killer (?:disabled|enabled)|Restarting (?:tasks:|kernel threads)")
 FAULT = re.compile(r"\b(?:warn(?:ing)?|error|failed|failure|timeout|timed out|aborted)\b|"
@@ -114,7 +118,7 @@ def require(condition, reason):
         raise Rejected(reason)
 
 
-def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
+def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_endurance=False, wifi_unplugged=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
@@ -141,12 +145,14 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
-    noirq = noirq or irq_timer
+    require(not (callbacks and irq_timer), "Unexpected timer trial with noirq callbacks")
+    noirq = noirq or callbacks or irq_timer
     late = late or noirq
     devpm = devpm or late
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
-                           (NOIRQ_FLAG, noirq), (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
+                           (NOIRQ_FLAG, noirq), (CALLBACKS_FLAG, callbacks),
+                           (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
                            (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie),
                            (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume), (WIFI_CYCLES_FLAG, wifi_cycles),
                            (ENDURANCE_FLAG, wifi_endurance), (UNPLUGGED_FLAG, wifi_unplugged)):
@@ -256,7 +262,7 @@ def watchdog(lines, events, begin, thaw, cl0, *, power_waits_us=0, freezer_ms=0)
                 watchdog_sample_ms=delta // 1_000_000, pid1_reload_after_thaw=True)
 
 
-def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, irq_timer=False,
+def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False, irq_timer=False,
            idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
            wifi_endurance=False, wifi_unplugged=False, standby=None):
@@ -277,7 +283,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                 isinstance(standby.get("cycles"), list) and len(standby["cycles"]) == wakes,
                 "Expected matching standby report")
     lines, cmd = boot(raw, scsi=scsi, prepare=prepare, devpm=devpm, late=late,
-                      noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
+                      noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
                       idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi,
                       wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_endurance=wifi_endurance,
@@ -288,7 +294,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     power = power_wake or power_timeout or idle_cycles
     idle_loop = idle_loop or power
     irq_timer = irq_timer or idle_loop
-    noirq = noirq or irq_timer
+    noirq = noirq or callbacks or irq_timer
     late = late or noirq
     devpm = devpm or late
     prepare = prepare or devpm
@@ -301,10 +307,18 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
         require([line for _, line in pcie] == (sequence if thaw_pcie else []),
                 "Unexpected PCIe or Wi-Fi event or incomplete cold start and stop")
     records = [(i, line) for i, line in enumerate(lines) if FREEZER.search(line)]
-    expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + irq_timer + idle_loop + power
+    expected = 15 + scsi + prepare + 3 * devpm + 2 * late + 2 * noirq + callbacks + irq_timer + idle_loop + power
     count = wakes if idle_cycles else 1
     width = expected + idle_cycles
     require(len(records) == count * width and records[0][0] > cmd, "Missing or repeated freezer records")
+    # Each USI parent reports the same registers at probe and resume_noirq.
+    # Probe order can vary. Only the callback profile can repeat those reports.
+    usi = [(i, line) for i, line in enumerate(lines) if "adapter-only USI" in line]
+    if callbacks:
+        require(len(usi) == 4 and sorted(line for i, line in usi if cmd < i < records[0][0]) == USI_RECORDS,
+                "Missing or unexpected USI probe or resume report")
+    else:
+        require(all(i < records[0][0] for i, _ in usi), "Unexpected USI resume")
     watchdogs = watchdog_records(lines)
     cycles = []
     for index in range(count):
@@ -320,7 +334,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                 check_thaw(lines, watchdogs, records[start - 1][0], pos)
         timer_cycle = idle_cycles and (index > 0 or not first_power)
         result = cycle_report(lines, group, watchdogs, scsi=scsi, prepare=prepare, devpm=devpm,
-                              late=late, noirq=noirq, irq_timer=irq_timer, idle_loop=idle_loop,
+                              late=late, noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
                               power=power, power_timeout=power_timeout or timer_cycle)
         if not idle_cycles:
             return result
@@ -503,7 +517,7 @@ def check_thaw(lines, watchdogs, thaw, marker, *, end=None, row=None, next_freez
         check_overlap(events, marker, row, next_freeze=next_freeze)
 
 
-def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, irq_timer, idle_loop,
+def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq, callbacks, irq_timer, idle_loop,
                  power, power_timeout):
     begin, thaw = records[0][0], records[-1][0]
     require(not any(FAULT.search(line) for line in lines[begin:thaw]),
@@ -569,17 +583,24 @@ def cycle_report(lines, records, watchdogs, *, scsi, prepare, devpm, late, noirq
             dpm.update(dpm_power_irq=irq, dpm_power_entered=True, dpm_power_fallback=bool(fallback),
                        dpm_power_returned_us=power_us, dpm_power_masked=power_masked)
         if noirq:
+            if callbacks:
+                window = lines[cl0[0][0] + 1:cl0[1][0]]
+                require(all(line in window for line in USI_RECORDS), "Missing USI resume during device freeze")
+                pos, line = next(events)
+                require(line == CALLBACKS_RECORD and lines[pos + 1].startswith("PM: shiba-dpm: noirq="),
+                        "Missing or detached noirq callback report")
             match = NOIRQ_RECORD.fullmatch(take())
-            require(match, "Missing IRQ-only device report or unexpected driver callback")
-            entered, returned = map(int, match.groups())
+            require(match, "Missing or malformed noirq device report")
+            entered, returned, down, up = map(int, match.groups())
+            require((down, up) == ((6, 8) if callbacks else (0, 0)), "Unexpected noirq callback count")
             require(entered == returned, "Incomplete noirq resume")
             match = IRQ_RECORD.fullmatch(take())
             require(match, "Missing IRQ suspension report")
             irqs, masked, unmasked = map(int, match.groups())
             require(3 <= irqs == masked == unmasked <= 65535, "Incomplete IRQ restoration")
             require(not irq_timer or still_masked == masked, "IRQ count changed during timer wait")
-            dpm.update(dpm_noirq=entered, dpm_restored=returned, dpm_suspend_noirq=0,
-                       dpm_resume_noirq=0, dpm_irqs=irqs, dpm_masked=masked, dpm_unmasked=unmasked)
+            dpm.update(dpm_noirq=entered, dpm_restored=returned, dpm_suspend_noirq=down,
+                       dpm_resume_noirq=up, dpm_irqs=irqs, dpm_masked=masked, dpm_unmasked=unmasked)
         if late:
             match = DIRECT_RECORD.fullmatch(take())
             require(match, "Missing direct completion report")
@@ -650,6 +671,7 @@ if __name__ == "__main__":
     profile.add_argument("--devpm", action="store_true", help="Require synchronous device suspend and resume")
     profile.add_argument("--late", action="store_true", help="Require late suspend and early resume")
     profile.add_argument("--noirq", action="store_true", help="Require the IRQ-only noirq walk")
+    profile.add_argument("--callbacks", action="store_true", help="Require PMU, HSI2C, USI and bus noirq callbacks")
     profile.add_argument("--irq-timer", action="store_true", help="Require timer delivery with device IRQs suspended")
     profile.add_argument("--idle-loop", action="store_true", help="Require a timer wake from the s2idle loop")
     profile.add_argument("--power-wake", action="store_true", help="Require a Power wake before the fallback")
@@ -677,7 +699,8 @@ if __name__ == "__main__":
             standby = json.loads(args.standby_report.read_bytes())
             require(isinstance(standby, dict), "Invalid standby report")
         print(json.dumps(report(args.capture.read_bytes(), scsi=args.scsi, prepare=args.prepare,
-                                devpm=args.devpm, late=args.late, noirq=args.noirq, irq_timer=args.irq_timer,
+                                devpm=args.devpm, late=args.late, noirq=args.noirq, callbacks=args.callbacks,
+                                irq_timer=args.irq_timer,
                                 idle_loop=args.idle_loop, power_wake=args.power_wake,
                                 power_timeout=args.power_timeout, idle_cycles=args.idle_cycles,
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
