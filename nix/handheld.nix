@@ -353,6 +353,21 @@ rec {
       cmp resume.enabled cycles.enabled
     '';
   });
+  # Check driver noirq callbacks with the radio stopped for each timed wake.
+  stablePhoshWifiCallbacksKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-callbacks";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > cycles.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks-idle.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-callbacks.patch}
+      bash scripts/config --enable SHIBA_PHOSH_CALLBACKS_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y > callbacks.enabled
+      cmp cycles.enabled callbacks.enabled
+    '';
+  });
   # Preserve the short test's budgets, but require a detached, idle
   # USB sink. Allow room for a complete on-device log without UART.
   stablePhoshWifiUnpluggedKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {

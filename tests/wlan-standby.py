@@ -37,6 +37,7 @@ class Standby(unittest.TestCase):
             (self.folder / name).write_bytes(b"run freezer\n" if name == "freezer" else name.encode())
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
+        self.callbacks = False
         self.unplugged = False
         self.detached_cc = 0x10
         self.rounds = 3
@@ -152,6 +153,8 @@ class Standby(unittest.TestCase):
             b.phosh = "phosh-power-rejoin" if self.power and b.number == 1 else "phosh-rejoin"
             if self.rounds == 30:
                 b.phosh = "phosh-endurance"
+            if self.callbacks:
+                b.phosh = "phosh-wifi-callbacks"
             if self.unplugged:
                 b.phosh = "phosh-unplugged"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
@@ -219,6 +222,8 @@ class Standby(unittest.TestCase):
         mode = "phosh-power-standby" if self.power else "phosh-standby"
         if self.rounds == 30:
             mode = "phosh-endurance"
+        if self.callbacks:
+            mode = "phosh-wifi-callbacks"
         if self.unplugged:
             mode = "phosh-unplugged"
         try:
@@ -248,6 +253,15 @@ class Standby(unittest.TestCase):
 
     def test_timer(self):
         self.exercise()
+
+    def test_callbacks(self):
+        self.callbacks = True
+        self.exercise()
+
+    def test_callbacks_abort_before_radio_restart(self):
+        self.callbacks = True
+        self.fail_at("phosh", 1)
+        self.assertNotIn("radio-start", self.station.history)
 
     def usb(self, connected=True):
         self.unplugged = True

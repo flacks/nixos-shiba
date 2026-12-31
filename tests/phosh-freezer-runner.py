@@ -28,6 +28,9 @@ TIMER = "PM: shiba-dpm: timer_ms=200 fired_us=201000 completed_us=201050 still_m
 IDLE = "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=14\n"
 IRQS = "PM: shiba-dpm: irqs=14 masked=14 unmasked=14\n"
 IDLE_REPORT = TIMER + IDLE + REPORT + COUNTS + IRQS
+WIFI_TIMER = TIMER.replace("still_masked=14", "still_masked=13")
+WIFI_IDLE = IDLE.replace("masked=14", "masked=13")
+WIFI_REPORT = REPORT + COUNTS + IRQS.replace("=14", "=13")
 
 # Keep the runner's control flow and EXIT trap. Only map its filesystem roots
 # and simulated uid. The child inherits no shell functions or host PATH.
@@ -74,10 +77,12 @@ model_wake() {
         elapsed=6999999
     fi
     echo "shiba-wlan-host 13120000.pcie: phosh idle cycle=$cycle begin" >>kernel-log
+    if ((callbacks)); then cat timer >>kernel-log; fi
     echo "PM: shiba-dpm: idle_ms=200 fired_us=204000 returned_us=204050 entered=1 fallback=0 masked=13" >>kernel-log
     line="PM: shiba-dpm: power_irq=$irq entered=$entered fallback=$fallback returned_us=$elapsed masked=13"
     if [[ $MODE != first-missing ]]; then echo "$line" >>kernel-log; fi
     if [[ $MODE == first-duplicate ]]; then echo "$line" >>kernel-log; fi
+    if ((callbacks)); then cat reports >>kernel-log; fi
 }
 findmnt() { echo '/dev/mapper/mobile-root ext4'; }
 systemctl() {
@@ -239,7 +244,7 @@ printf() {
     if [[ $1 == 'freeze\n' || $1 == 'freeze-%d\n' ]]; then
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
-        if ((callbacks)); then cat reports >>kernel-log; fi
+        if ((callbacks && !wifi_resume)); then cat reports >>kernel-log; fi
         if [[ $1 == 'freeze-%d\n' ]]; then
             echo "$2" >>cycles
             if ((wifi_resume)); then model_wake "$2"; fi
@@ -319,7 +324,7 @@ def inventory(root, mode):
             (block / "device").symlink_to(devices / "0:0:0:2" if mode == "mismatch" and lun == 3 else dev)
 
 
-def prior_wakes(number, power, mode):
+def prior_wakes(number, power, mode, callbacks=False):
     """Model completed earlier invocations on the same boot, each followed by a restart."""
     log = []
     for n in range(1, number):
@@ -344,6 +349,9 @@ def prior_wakes(number, power, mode):
         log[1] = re.sub(r"returned_us=\d+", "returned_us=249999", log[1])
     if mode == "prior-source":
         log[1] = log[1].replace("fallback=0", "fallback=2")
+    if callbacks:
+        return "".join(WIFI_TIMER + WIFI_IDLE + line + "\n" + WIFI_REPORT
+                       if line.startswith("PM: shiba-dpm: power_irq=") else line + "\n" for line in log)
     return "".join(line + "\n" for line in log)
 
 
@@ -557,6 +565,9 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             (platform / "drivers/simple-pm-bus/other").symlink_to(dev)
         files["kernel-log"] = REPORT if mode == "stale-callbacks" else "PM: unrelated message\n"
         files["reports"] = IDLE_REPORT if callbacks_idle else REPORT + COUNTS
+        if wifi_cycle:
+            files["timer"] = WIFI_TIMER
+            files["reports"] = WIFI_REPORT
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -634,9 +645,9 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         if wifi_resume:
             irq = 35 if mode == "mismatched-irq" else 34
             files["proc/interrupts"] = f"{irq}: 3 0 0 0 0 0 0 0 4 gpio-keys: KEY_POWER\n"
-            files["kernel-log"] = "PM: unrelated message\n"
+            files.setdefault("kernel-log", "PM: unrelated message\n")
             if wifi_cycle:
-                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode)
+                files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks)
             if mode == "stale-report":
                 files["kernel-log"] += "PM: shiba-dpm: power_irq=34 entered=1 fallback=0 returned_us=3500000 masked=13\n"
         if mode == "stale-msi":
@@ -677,6 +688,14 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             else ["--scsi"] if scsi else [])
     if wifi_cycle:
         args = ["--wifi-cycles-power" if wifi_resume_power else "--wifi-cycles", str(wifi_cycle)]
+        if callbacks or mode == "callbacks-on-cycles":
+            args[0] = "--wifi-callbacks"
+            if mode == "callbacks-power":
+                args[0] = "--wifi-callbacks-power"
+            if mode == "cycles-on-callbacks":
+                args[0] = "--wifi-cycles"
+            if mode == "power-on-callbacks":
+                args[0] = "--wifi-cycles-power"
         if endurance:
             args[0] = "--wifi-endurance-power" if mode == "endurance-power" else "--wifi-endurance"
         if unplugged:
@@ -797,7 +816,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             expected = ["probe"]
         elif mode in ("stale-feed", "bad-feed", "stuck-high", "relock", "stuck-dark"):
             expected = ["probe", "write before", "read before", "light"]
-        elif mode in ("no-blank", "idle-at-trigger", "stale-at-trigger", "high-at-trigger", "low-at-trigger"):
+        elif mode in ("no-blank", "idle-at-trigger", "stale-at-trigger", "callbacks-at-trigger",
+                      "high-at-trigger", "low-at-trigger"):
             expected = ["probe", "write before", "read before", "light", "sync", "blank", "light"]
         elif "sync" in expected:
             expected.insert(expected.index("sync"), "light")
@@ -897,6 +917,40 @@ for number, key, prior, cases in (
     for mode in cases if key and number > 1 else ("success", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), wifi_cycle=number, wifi_resume_power=key, prior_power=prior)
+
+# The callback profile always waits for the timer, including in the first round.
+for number in (1, 2, 3):
+    for observe in (False, True):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("success", Path(tmp), wifi_cycle=number, callbacks=True, observe_reload=observe)
+for mode in (*callbacks_only, *timer_only, *idle_only, "missing-round-config", "missing-round-tag",
+             "missing-power-config", "missing-power-tag", "unexpected-endurance-config", "unexpected-endurance-tag",
+             "unexpected-unplugged-config", "unexpected-unplugged-tag", "missing-number", "extra-number",
+             "invalid-number-0", "invalid-number-01", "invalid-number-4", "duplicate-observe", "callbacks-power",
+             "cycles-on-callbacks", "power-on-callbacks", "first-key", "first-extra-edge", "first-missing",
+             "first-duplicate", "first-not-entered", "first-cycle", "first-wrong-irq", "first-short", "final-lock"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, callbacks=True, observe_reload=True)
+with tempfile.TemporaryDirectory() as tmp:
+    test("callbacks-on-cycles", Path(tmp), wifi_cycle=1)
+for mode in ("prior-power", "prior-second-key", "prior-missing", "prior-duplicate", "prior-no-restart",
+             "prior-out-of-order", "prior-time", "prior-irq", "third-early", "final-power"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=3, callbacks=True, prior_power=mode == "prior-power")
+for field, bad in (("timer", ""), ("timer", TIMER), ("timer", WIFI_TIMER * 2),
+                   ("reports", WIFI_REPORT.replace("buses=4/4", "buses=3/4")),
+                   ("reports", WIFI_REPORT.replace("resume_noirq=8", "resume_noirq=7")),
+                   ("reports", WIFI_REPORT.replace("unmasked=13", "unmasked=14")),
+                   ("reports", WIFI_REPORT + "shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw\n")):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("bad-callbacks", Path(tmp), wifi_cycle=2, callbacks=True, override={field: bad})
+for old, new in ((REPORT, ""), (COUNTS, COUNTS * 2), (WIFI_TIMER + WIFI_IDLE, WIFI_IDLE + WIFI_TIMER),
+                 (WIFI_TIMER, TIMER), (WIFI_IDLE, IDLE), (REPORT + COUNTS, COUNTS + REPORT),
+                 ("suspend_noirq=6", "suspend_noirq=2"), ("returned_us=7010000", "returned_us=7500000"),
+                 ("pmu=1/1", "pmu=1/0"), ("irqs=13", "irqs=14"), ("cycle=2", "cycle=1")):
+    with tempfile.TemporaryDirectory() as tmp:
+        stale = prior_wakes(3, False, "", callbacks=True).replace(old, new, 1)
+        test("bad-history", Path(tmp), wifi_cycle=3, callbacks=True, override={"kernel-log": stale})
 
 # Only the numbered worker can keep observing PID 1's watchdog feed.
 for profile in ({}, {"idle_cycles": True}, {"wifi_resume": True}, {"wifi_resume_power": True}):
@@ -1039,4 +1093,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified twenty profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified 21 profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

@@ -120,7 +120,8 @@ def require(condition, reason):
 
 def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False, callbacks=False, irq_timer=False,
          idle_loop=False, power_wake=False, power_timeout=False, idle_cycles=False, thaw_pcie=False,
-         thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_endurance=False, wifi_unplugged=False):
+         thaw_wifi=False, wifi_resume=False, wifi_cycles=False, wifi_callbacks=False,
+         wifi_endurance=False, wifi_unplugged=False):
     # Adjacent installed boots can have the exact same uname. The kernel may
     # wrap its command line over multiple printk records, each with CMD.
     lines = [PREFIX.sub("", line.removesuffix("\r")) for line in
@@ -137,8 +138,9 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     commands = [line for line in lines[start:end] if line.startswith(CMD)]
     require(all(line.endswith(" \\") for line in commands[:-1]) and not commands[-1].endswith(" \\"),
             "Incomplete or repeated kernel command line")
-    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi, wifi_resume, wifi_cycles)) <= 1,
-            "Ambiguous Power outcome")
+    require(sum((power_wake, power_timeout, idle_cycles, thaw_pcie, thaw_wifi,
+                 wifi_resume, wifi_cycles, wifi_callbacks)) <= 1, "Ambiguous Power outcome")
+    wifi_cycles = wifi_cycles or wifi_callbacks
     wifi_resume = wifi_resume or wifi_cycles
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -152,7 +154,7 @@ def boot(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False
     devpm = devpm or late
     for flag, required in ((SCSI_FLAG, scsi or prepare or devpm), (PREPARE_FLAG, prepare or devpm),
                            (DEVPM_FLAG, devpm), ("pm_async=off", devpm), (LATE_FLAG, late),
-                           (NOIRQ_FLAG, noirq), (CALLBACKS_FLAG, callbacks),
+                           (NOIRQ_FLAG, noirq), (CALLBACKS_FLAG, callbacks or wifi_callbacks),
                            (TIMER_FLAG, irq_timer), (IDLE_FLAG, idle_loop),
                            (POWER_FLAG, power), (CYCLES_FLAG, idle_cycles), (THAW_FLAG, thaw_pcie),
                            (WIFI_FLAG, thaw_wifi), (RESUME_FLAG, wifi_resume), (WIFI_CYCLES_FLAG, wifi_cycles),
@@ -267,10 +269,10 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, power_timeout=False,
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
-           wifi_endurance=False, wifi_unplugged=False, standby=None):
-    # Each radio profile accepts a timer-only or Power-first run on the
-    # same image. Select the expected wakes independently of the capture.
-    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
+           wifi_callbacks=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
+    # Select the expected wakes independently of the capture. Wi-Fi with
+    # driver noirq callbacks permits only three consecutive timer fallbacks.
+    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power, wifi_callbacks,
                  wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
     first_power = wifi_resume_power or wifi_cycles_power
@@ -279,7 +281,7 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     wakes = 30 if wifi_endurance else 3
     require(not (wifi_endurance or wifi_unplugged) or standby is not None, "Missing standby report")
     if standby is not None:
-        require(wifi_cycles and isinstance(standby, dict) and standby.get("power") is first_power and
+        require((wifi_cycles or wifi_callbacks) and isinstance(standby, dict) and standby.get("power") is first_power and
                 standby.get("unplugged", False) is wifi_unplugged and
                 all(standby.get(key) is True for key in ("active", "associated", "ipv4")) and
                 isinstance(standby.get("cycles"), list) and len(standby["cycles"]) == wakes,
@@ -291,8 +293,10 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
                       noirq=noirq, callbacks=callbacks, irq_timer=irq_timer, idle_loop=idle_loop,
                       power_wake=power_wake, power_timeout=power_timeout,
                       idle_cycles=idle_cycles, thaw_pcie=thaw_pcie, thaw_wifi=thaw_wifi,
-                      wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_endurance=wifi_endurance,
-                      wifi_unplugged=wifi_unplugged)
+                      wifi_resume=wifi_resume, wifi_cycles=wifi_cycles, wifi_callbacks=wifi_callbacks,
+                      wifi_endurance=wifi_endurance, wifi_unplugged=wifi_unplugged)
+    callbacks = callbacks or wifi_callbacks
+    wifi_cycles = wifi_cycles or wifi_callbacks
     wifi_resume = wifi_resume or wifi_cycles
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -320,7 +324,8 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
     # Probe order can vary. Only the callback profiles can repeat those reports.
     usi = [(i, line) for i, line in enumerate(lines) if "adapter-only USI" in line]
     if callbacks:
-        require(len(usi) == 4 and sorted(line for i, line in usi if cmd < i < records[0][0]) == USI_RECORDS,
+        require(len(usi) == (count + 1) * len(USI_RECORDS) and
+                sorted(line for i, line in usi if cmd < i < records[0][0]) == USI_RECORDS,
                 "Missing or unexpected USI probe or resume report")
     else:
         require(all(i < records[0][0] for i, _ in usi), "Unexpected USI resume")
@@ -690,6 +695,8 @@ if __name__ == "__main__":
     profile.add_argument("--wifi-resume-power", action="store_true",
                          help="Require Wi-Fi restart after one Power wake followed by two timer wakes")
     profile.add_argument("--wifi-cycles", action="store_true", help="Require Wi-Fi restart after each timer wake")
+    profile.add_argument("--wifi-callbacks", action="store_true",
+                         help="Require noirq callbacks and Wi-Fi restart on all three timer wakes")
     profile.add_argument("--wifi-cycles-power", action="store_true",
                          help="Require Wi-Fi restart after each wake, Power first then two timers")
     profile.add_argument("--wifi-unplugged", action="store_true",
@@ -713,6 +720,7 @@ if __name__ == "__main__":
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
                                 wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power,
                                 wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power,
+                                wifi_callbacks=args.wifi_callbacks,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

@@ -10,7 +10,8 @@ import subprocess
 import sys
 import tempfile
 
-wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance", "--phosh-wifi-unplugged")
+wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance", "--phosh-wifi-unplugged",
+               "--phosh-wifi-callbacks")
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
             "--phosh-callbacks", "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-callbacks-idle",
@@ -30,13 +31,13 @@ phosh_thaw_pcie = mode == "--phosh-thaw-pcie" or phosh_thaw_wifi
 phosh_wifi_endurance = mode == "--phosh-wifi-endurance"
 phosh_wifi_unplugged = mode == "--phosh-wifi-unplugged"
 extended_log = phosh_wifi_endurance or phosh_wifi_unplugged
-phosh_wifi_cycles = mode == "--phosh-wifi-cycles" or extended_log
+phosh_wifi_cycles = mode in ("--phosh-wifi-cycles", "--phosh-wifi-callbacks") or extended_log
 phosh_wifi_resume = mode == "--phosh-wifi-resume" or phosh_wifi_cycles
 phosh_idle_cycles = mode == "--phosh-idle-cycles" or phosh_thaw_pcie or phosh_wifi_resume
 phosh_power_wake = mode == "--phosh-power-wake" or phosh_idle_cycles
 phosh_idle_loop = mode in ("--phosh-idle-loop", "--phosh-callbacks-idle") or phosh_power_wake
 phosh_irq_timer = mode == "--phosh-irq-timer" or phosh_idle_loop
-phosh_callbacks = mode in ("--phosh-callbacks", "--phosh-callbacks-idle")
+phosh_callbacks = mode in ("--phosh-callbacks", "--phosh-callbacks-idle", "--phosh-wifi-callbacks")
 phosh_noirq = mode == "--phosh-noirq" or phosh_callbacks or phosh_irq_timer
 phosh_late = mode == "--phosh-late" or phosh_noirq
 phosh_devpm = mode == "--phosh-devpm" or phosh_late
@@ -230,6 +231,23 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "Unexpected v4 kernel release", kernel=altered)
         shutil.copyfile(kernel / "kernelrelease", altered / "kernelrelease")
         callbacks = b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n"
+
+        def reject_substitution(other, other_config, change_callbacks):
+            # Replacing the external config, even together with its callback
+            # log string, must fail the check against the compiled config.
+            (altered / "config").write_text(other_config)
+            if change_callbacks:
+                pack(dest, "Unexpected Phosh noirq callback observation", kernel=altered, profile=other)
+                image = (kernel / "Image").read_bytes()
+                image = image.replace(callbacks, b"X" * len(callbacks)) if phosh_callbacks else image + callbacks
+                (altered / "Image").write_bytes(image)
+                (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
+            pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
+            if change_callbacks:
+                for name in ("Image", "Image.sha256"):
+                    shutil.copyfile(kernel / name, altered / name)
+            shutil.copyfile(kernel / "config", altered / "config")
+
         if profile_name in ("--phosh-callbacks", "--phosh-noirq", "--phosh-callbacks-idle", "--phosh-idle-loop"):
             setting = "CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n"
             assert config.splitlines(keepends=True).count(setting) == int(phosh_callbacks)
@@ -237,28 +255,16 @@ with tempfile.TemporaryDirectory() as tmp:
                 wrong = config.replace(setting, "") + setting.replace("=y", "=" + value)
                 (altered / "config").write_text(wrong)
                 pack(dest, "Unexpected v4 settings", kernel=altered)
-            # Switching both external config and log string must still fail
-            # the comparison with the config compiled into the image.
             if phosh_idle_loop:
                 other = "--phosh-idle-loop" if phosh_callbacks else "--phosh-callbacks-idle"
             else:
                 other = "--phosh-noirq" if phosh_callbacks else "--phosh-callbacks"
-            (altered / "config").write_text(config.replace(setting, "") if phosh_callbacks else config + setting)
-            pack(dest, "Unexpected Phosh noirq callback observation", kernel=altered, profile=other)
-            image = (kernel / "Image").read_bytes()
-            image = image.replace(callbacks, b"X" * len(callbacks)) if phosh_callbacks else image + callbacks
-            (altered / "Image").write_bytes(image)
-            (altered / "Image.sha256").write_text(hashlib.sha256(image).hexdigest() + "\n")
-            pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
-            for name in ("config", "Image", "Image.sha256"):
-                shutil.copyfile(kernel / name, altered / name)
+            reject_substitution(other, config.replace(setting, "") if phosh_callbacks else config + setting, True)
         if phosh_wifi_resume:
-            # The profiles share symbols and log strings. Switching the
-            # external config alone must fail the embedded config check.
             settings = ("CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", "CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\n",
-                        "CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\n")
+                        "CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\n", "CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y\n")
             resume_config = config
-            required_options = (phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged)
+            required_options = (phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged, phosh_callbacks)
             for setting, required in zip(settings, required_options, strict=True):
                 assert config.splitlines(keepends=True).count(setting) == int(required)
                 resume_config = resume_config.replace(setting, "")
@@ -272,13 +278,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 for wrong in ("", shift * 2, "CONFIG_LOG_BUF_SHIFT=17\n"):
                     (altered / "config").write_text(config.replace(shift, wrong))
                     pack(dest, "Unexpected v4 settings", kernel=altered)
-            alternatives = ((), (settings[0],), settings[:2], (settings[0], settings[2]))
+            alternatives = ((), (settings[0],), settings[:2], (settings[0], settings[2]), (settings[0], settings[3]))
             for options, other in zip(alternatives, wifi_trials, strict=True):
                 if other != profile_name:
-                    alternate = "CONFIG_LOG_BUF_SHIFT=22\n" if len(options) == 2 else "CONFIG_LOG_BUF_SHIFT=17\n"
-                    (altered / "config").write_text(resume_config.replace(shift, alternate) + "".join(options))
-                    pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
-            shutil.copyfile(kernel / "config", altered / "config")
+                    extended = settings[1] in options or settings[2] in options
+                    alternate = "CONFIG_LOG_BUF_SHIFT=22\n" if extended else "CONFIG_LOG_BUF_SHIFT=17\n"
+                    other_config = resume_config.replace(shift, alternate) + "".join(options)
+                    reject_substitution(other, other_config, phosh_callbacks != (settings[3] in options))
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
         if profile_name == "--wlan-client" or wlan_keys:

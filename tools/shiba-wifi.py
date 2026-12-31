@@ -102,10 +102,11 @@ REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 INDIVIDUAL = ("phosh-rejoin", "phosh-power-rejoin")
 PHOSH_BATCH = ("phosh-cycle", "phosh-power-cycle")
 STANDBY_SHORT = ("phosh-standby", "phosh-power-standby")
+CALLBACKS = "phosh-wifi-callbacks"
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 ENDURANCE_CYCLES = 30
-STANDBY = STANDBY_SHORT + (ENDURANCE, UNPLUGGED)
+STANDBY = STANDBY_SHORT + (CALLBACKS, ENDURANCE, UNPLUGGED)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -278,6 +279,10 @@ tr ' ' '\n' </proc/cmdline | grep -Fxq systemd.mask=shiba-wifi-boot.service
 
 CYCLES_BOOT = r"""
 test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)')" = shiba.phosh_wifi_cycles=1
+"""
+
+CALLBACKS_BOOT = r"""
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_callbacks(=|$)')" = shiba.phosh_callbacks=1
 """
 
 ENDURANCE_BOOT = r"""
@@ -607,9 +612,9 @@ exit 1
 """
 
 
-def standby_result(client, guard, endpoint, invoke, *, endurance=False, unplugged=False):
+def standby_result(client, guard, endpoint, invoke, *, callbacks=False, endurance=False, unplugged=False):
     cycles = ENDURANCE_CYCLES if endurance else 3
-    modes = (b"unplugged",) if unplugged else (b"timer",) if endurance else (b"power", b"timer")
+    modes = (b"unplugged",) if unplugged else (b"timer",) if endurance or callbacks else (b"power", b"timer")
     script = guard + PHOSH_LOG.replace("@BATCH@", "1") + f"cycles={cycles}\nready_size={len(modes[0]) + 1}\n" + r"""
 dir=/run/shiba-standby
 test "$(stat -fc %T /run)" = tmpfs
@@ -866,9 +871,10 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             raise ValueError
         return bool(options)
 
+    callbacks = trial(b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=")
     endurance = trial(b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=")
     unplugged = trial(b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=")
-    if (endurance and unplugged) or (action == UNPLUGGED and not unplugged):
+    if sum((callbacks, endurance, unplugged)) > 1 or (action == UNPLUGGED and not unplugged):
         raise ValueError
     if endurance or unplugged:
         shifts = [line for line in config.splitlines() if line.startswith(b"CONFIG_LOG_BUF_SHIFT=")]
@@ -886,8 +892,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if endurance:
             cycle_modes = (ENDURANCE,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
-        elif unplugged:
-            cycle_modes = (UNPLUGGED,) + RESULT
+        elif unplugged or callbacks:
+            cycle_modes = (UNPLUGGED if unplugged else CALLBACKS,) + RESULT
             rounds = (1,) if action == "awake-start" else (1, 4)
         elif individual:
             cycle_modes = INDIVIDUAL + STANDBY_SHORT + RESULT
@@ -937,6 +943,11 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         else:
             guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)' >/dev/null; then exit 1; fi
 """
+        if callbacks:
+            guard += CALLBACKS_BOOT
+        else:
+            guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_callbacks(=|$)' >/dev/null; then exit 1; fi
+"""
         if endurance:
             guard += ENDURANCE_BOOT
         else:
@@ -963,6 +974,9 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         raise ValueError
     if image.count(b"phosh Wi-Fi restart after thaw\n") != int(resume):
         raise ValueError
+    if (image.count(b"shiba-callbacks: pmu=") != int(callbacks) or
+            (callbacks and b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n" not in image)):
+        raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1
         if (awake or b"CONFIG_SUSPEND=y" in config.splitlines() or
@@ -984,7 +998,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
         if action in RESULT:
-            return standby_result(client, guard, endpoint, invoke, endurance=endurance, unplugged=unplugged)
+            return standby_result(client, guard, endpoint, invoke, callbacks=callbacks,
+                                  endurance=endurance, unplugged=unplugged)
         return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or

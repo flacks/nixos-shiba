@@ -103,9 +103,11 @@ PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-pow
 REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-power"}
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
+CALLBACKS = "phosh-wifi-callbacks"
 ENDURANCE_ROUNDS = 30
-NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged"}
-STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED)
+NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
+            CALLBACKS: "--wifi-callbacks"}
+STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED, CALLBACKS)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
 
@@ -265,7 +267,7 @@ def preflight(station, number, phosh, *, detached=False):
     if phosh is not None:
         if phosh == ENDURANCE:
             require(detached)
-        elif phosh == UNPLUGGED:
+        elif phosh in (UNPLUGGED, CALLBACKS):
             require(detached and number <= 3)
         elif phosh in REJOIN:
             require(number <= 3 and (number == 1 or phosh == "phosh-rejoin"))
@@ -619,7 +621,7 @@ def standby(boot, station, wifi, mode, locks, folder):
 def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
     ready, result = folder / "ready", folder / "result"
     count = ENDURANCE_ROUNDS if mode == ENDURANCE else 3
-    timer = mode if mode in (ENDURANCE, UNPLUGGED) else "phosh-rejoin"
+    timer = mode if mode in NUMBERED else "phosh-rejoin"
     freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
     rounds = [dict(freezer=freezer, keys=keys,
                    stop=public_script(folder / f"stop{i}").decode(),

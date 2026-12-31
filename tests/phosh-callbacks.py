@@ -108,6 +108,14 @@ static struct device devices[] = {
     PLATFORM(SHIBA_USB_BUS, "shiba-usb-handoff", "simple-bus"),
 };
 static const unsigned int buses = BIT(SHIBA_AMBA) | BIT(SHIBA_ODM) | BIT(SHIBA_UFS_BUS) | BIT(SHIBA_USB_BUS);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+enum { IRQ_COUNT = 13 };
+struct shiba_idle_report { bool fallback; };
+static bool armed;
+static unsigned int power_waits;
+#else
+enum { IRQ_COUNT = 14 };
+#endif
 static struct {
     int owner, irqs, masked, unmasked;
     unsigned int noirq_calls, restore_calls, late, syscore, noirq, restored;
@@ -116,6 +124,11 @@ static struct {
     unsigned long long timer_ns;
     unsigned int fired_us, completed_us;
     int still_masked, idle, idle_masked;
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+    unsigned long deadline;
+    int power_irq, power_masked;
+    struct shiba_idle_report power;
 #endif
 } shiba_dpm;
 static int current = 1, async_error;
@@ -153,7 +166,7 @@ static int shiba_tcpm_quiesce(bool acquire)
 static int shiba_dpm_irqs(bool expected)
 {
     assert(held && masked == expected);
-    return 14;
+    return IRQ_COUNT;
 }
 
 /* Simulate the core list walk, counting attempts separately from successes.
@@ -218,13 +231,14 @@ static int dpm_suspend_noirq(pm_message_t state)
 }
 
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
-enum wait_case { OK, TIMEOUT, BROKEN_SUSPEND, EARLY_RESUME, IDLE_ERROR };
+enum wait_case { OK, TIMEOUT, BROKEN_SUSPEND, EARLY_RESUME, IDLE_ERROR,
+                 LATE_RESUME, KEY_WAKE, POWER_ERROR, OVERRUN, DISARM_ERROR };
 static enum wait_case scenario;
 static unsigned int timers, waits, drains;
 typedef unsigned long long u64;
 static u64 now;
 struct timer_list { bool armed; };
-#define jiffies 0
+static unsigned long jiffies;
 #define msecs_to_jiffies(n) (n)
 #define NSEC_PER_MSEC 1000000ULL
 #define NSEC_PER_USEC 1000ULL
@@ -256,10 +270,38 @@ static void timer_delete_sync(struct timer_list *t)
 static int shiba_dpm_idle_wait(int *idle)
 {
     assert(idle == &shiba_dpm.idle && held && masked && drains == 1 && !waits);
-    assert(shiba_dpm_wait_ready() && shiba_dpm.still_masked == 14);
+    assert(shiba_dpm_wait_ready() && shiba_dpm.still_masked == IRQ_COUNT);
     waits++;
+    if (scenario == LATE_RESUME)
+        shiba_dpm.restore_calls++;
     return scenario == IDLE_ERROR ? -EIO : 0;
 }
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+static int shiba_dpm_power_arm(void)
+{
+    assert(held && !masked && !armed);
+    armed = true;
+    return 91;
+}
+static int shiba_dpm_power_disarm(void)
+{
+    assert(held && !masked && armed);
+    armed = false;
+    return scenario == DISARM_ERROR ? -EIO : 0;
+}
+static int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *report)
+{
+    assert(irq == 91 && report == &shiba_dpm.power && held && armed && masked);
+    assert(shiba_dpm_wait_ready() && waits == 1 && !power_waits);
+    power_waits++;
+    report->fallback = scenario != KEY_WAKE;
+    jiffies += scenario == OVERRUN ? 7501 : 7100;
+    return scenario == POWER_ERROR ? -EIO : 0;
+}
+#define pm_wakeup_irq() 0
+#define pm_wakeup_pending() false
+#include "power.h"
+#endif
 #endif
 
 #include "cycle.h"
@@ -273,7 +315,11 @@ static void reset(void)
     async_error = holds = 0;
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
     scenario = OK;
-    now = timers = waits = drains = 0;
+    now = jiffies = timers = waits = drains = 0;
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+    assert(!armed);
+    power_waits = 0;
 #endif
     for (int i = 0; i < 2; i++)
         calls[i] = omit[i] = fail[i] = bind[i] = 0;
@@ -287,9 +333,15 @@ static void cycle(int result, unsigned int expected_holds)
         assert(!calls[0] && !calls[1]);
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST
     if (!result)
-        assert(timers == 1 && waits == 1 && drains == 1 && shiba_dpm.idle_masked == 14);
+        assert(timers == 1 && waits == 1 && drains == 1 && shiba_dpm.idle_masked == IRQ_COUNT);
     if (!expected_holds || omit[0] || fail[0] || bind[0])
         assert(!timers && !waits);
+#endif
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+    assert(!armed);
+    if (!result)
+        assert(power_waits == 1 && shiba_dpm.power_masked == IRQ_COUNT &&
+               shiba_dpm.deadline == 7100 && shiba_dpm.power.fallback);
 #endif
 }
 
@@ -308,8 +360,20 @@ static void timed_failures(void)
         scenario = i;
         cycle(-EIO, 1);
         assert(timers == 1 && drains == 1 && waits == (i == IDLE_ERROR));
-        assert(calls[1] == SHIBA_RESUME_MASK && shiba_dpm.unmasked == 14);
+        assert(calls[1] == SHIBA_RESUME_MASK && shiba_dpm.unmasked == IRQ_COUNT);
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+        assert(!power_waits);
+#endif
     }
+#ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
+    for (int i = LATE_RESUME; i <= DISARM_ERROR; i++) {
+        reset();
+        scenario = i;
+        cycle(i == OVERRUN ? -ETIMEDOUT : -EIO, 1);
+        assert(power_waits == (i != LATE_RESUME));
+        assert(calls[1] == SHIBA_RESUME_MASK && shiba_dpm.unmasked == IRQ_COUNT);
+    }
+#endif
 }
 #endif
 
@@ -496,11 +560,17 @@ def main():
         binary = work / "model"
         (work / "timers.h").write_text(section(power, "static bool shiba_dpm_wait_ready(") +
                                         section(power, "static int shiba_dpm_timer_wait("))
-        for extra in ([], ["-DCONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST", "-DCONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST"]):
+        timers = ["-DCONFIG_SHIBA_PHOSH_IRQ_TIMER_TEST", "-DCONFIG_SHIBA_PHOSH_IDLE_LOOP_TEST"]
+        modes = [[], timers]
+        if "static int shiba_dpm_power_cycle(" in power:
+            (work / "power.h").write_text(section(power, "static int shiba_dpm_power_cycle("))
+            modes.append([*timers, "-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST",
+                          "-DCONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST"])
+        for extra in modes:
             subprocess.run([*cc, *flags, *extra, "-I", work, "-x", "c", "-", "-o", binary],
                            input=MODEL, text=True, check=True)
             subprocess.run([binary], check=True, timeout=15)
-    print("Phosh noirq callbacks: immediate and timed paths, dispatch, unwind and Zuma I2C bypass passed")
+    print(f"Phosh noirq callbacks: {len(modes)} profiles, dispatch, unwind and Zuma I2C bypass passed")
 
 
 if __name__ == "__main__":

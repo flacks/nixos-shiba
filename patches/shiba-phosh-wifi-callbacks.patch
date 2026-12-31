@@ -1,0 +1,24 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -2746 +2746 @@
+-/* Enter either timed wait only with the entire suspend pass complete. */
++/* Enter each timed wait only with the entire suspend pass complete. */
+@@ -2797,0 +2798,2 @@
++	if (!shiba_dpm_wait_ready())
++		return -EIO;
+@@ -2809,0 +2812,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
++	/* Never advance the numbered radio test on an early key wake. */
++	if (!ret && !shiba_dpm.power.fallback)
++		return -EIO;
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -527 +527,3 @@
+-	depends on SHIBA_PHOSH_NOIRQ_TEST && !SHIBA_PHOSH_POWER_WAKE_TEST
++	depends on SHIBA_PHOSH_NOIRQ_TEST
++	depends on !SHIBA_PHOSH_POWER_WAKE_TEST || SHIBA_PHOSH_WIFI_CYCLES_TEST
++	depends on !SHIBA_PHOSH_WIFI_UNPLUGGED_TEST && !SHIBA_PHOSH_WIFI_ENDURANCE_TEST
+@@ -533,0 +536,2 @@
++	  With the Power IRQ armed, require a timer wake on each of the
++	  three Wi-Fi cycles before allowing the radio to restart.

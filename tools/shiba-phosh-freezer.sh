@@ -35,14 +35,14 @@ if (($#)); then
         wifi_cycle=$2
         wifi_endurance=1
         observe_reload=1
-    elif [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power ]]; then
+    elif [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power || $1 == --wifi-callbacks ]]; then
         if [[ $# == 3 && $3 == --observe-reload ]]; then
             observe_reload=1
         else
             [[ $# == 2 ]]
         fi
         [[ $2 =~ ^[123]$ ]]
-        [[ $1 == --wifi-cycles || $2 == 1 ]]
+        [[ $1 != --wifi-cycles-power || $2 == 1 ]]
         wifi_cycle=$2
     else
         [[ $# == 1 ]]
@@ -50,7 +50,7 @@ if (($#)); then
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance|--wifi-unplugged)
+        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance|--wifi-unplugged|--wifi-callbacks)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -58,7 +58,7 @@ if (($#)); then
         --idle-loop|--callbacks-idle) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --callbacks|--noirq)
-            if [[ $1 == --callbacks || $1 == --callbacks-idle ]]; then callbacks=1; fi
+            if [[ $1 == --callbacks || $1 == --callbacks-idle || $1 == --wifi-callbacks ]]; then callbacks=1; fi
             noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
@@ -272,6 +272,10 @@ power_count() {
 # Check each numbered wake against the physical IRQ. A press after the
 # fallback can increment the IRQ count without having woken the system.
 wifi_wakes() {
+    if ((callbacks)); then
+        callback_report "$1"
+        return
+    fi
     dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" \
         -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" -v timer_only="$((wifi_endurance || wifi_unplugged))" '
         /phosh idle cycle=/ {
@@ -360,41 +364,58 @@ callback_inventory() {
     ((count == 8))
 }
 callback_report() {
-    dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" '
+    # Each completed earlier Wi-Fi cycle must end in a radio restart.
+    # The current cycle stops just before the worker is allowed to restart it.
+    dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
+        -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" '
+        BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
                    start>=200000 && start<=finish && finish<limit
         }
+        radio && /phosh idle cycle=/ {
+            if (step!="begin" || $0!="shiba-wlan-host 13120000.pcie: phosh idle cycle=" (completed+1) " begin") bad=1
+            step="timer"
+        }
         /shiba-dpm: timer_ms=/ {
-            timers++
             split($4, f, "="); split($5, t, "="); split($6, irq, "=")
-            if (!idle || reports || !in_window(f[2], t[2], 500000) || irq[2] !~ /^[1-9][0-9]*$/ ||
-                irq[2]<3 || irq[2]>65535 ||
+            if (step!="timer" || !in_window(f[2], t[2], 500000) || irq[2] !~ /^[1-9][0-9]*$/ ||
+                irq[2]<3 || irq[2]>65535 || (radio && irq[2]!=13) ||
                 $0 != "PM: shiba-dpm: timer_ms=200 fired_us=" f[2] " completed_us=" t[2] " still_masked=" irq[2]) bad=1
+            step="idle"
         }
         /shiba-dpm: idle_ms=/ {
-            waits++
             split($4, f, "="); split($5, t, "=")
-            if (timers!=1 || reports || !in_window(f[2], t[2], 420000) ||
+            if (step!="idle" || !in_window(f[2], t[2], 420000) ||
                 $0 != "PM: shiba-dpm: idle_ms=200 fired_us=" f[2] " returned_us=" t[2] " entered=1 fallback=0 masked=" irq[2]) bad=1
+            step=radio ? "power" : "callbacks"
         }
-        /shiba-dpm: power_irq=/ {bad=1}
+        /shiba-dpm: power_irq=/ {
+            split($6, t, "=")
+            if (step!="power" || t[2] !~ /^[1-9][0-9]*$/ || t[2]<7000000 || t[2]>=7500000 ||
+                $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=1 returned_us=" t[2] " masked=13") bad=1
+            step="callbacks"
+        }
         /shiba-callbacks:/ {
-            reports++
-            if (waits!=idle || $0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
+            if (step!="callbacks" || $0 != "PM: shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4") bad=1
+            step="counts"
         }
         /shiba-dpm: noirq=/ {
-            counts++
             split($3, n, "=")
-            if (reports!=1 || n[2] !~ /^[1-9][0-9]*$/ ||
+            if (step!="counts" || n[2] !~ /^[1-9][0-9]*$/ ||
                 $0 != "PM: shiba-dpm: noirq=" n[2] " restored=" n[2] " suspend_noirq=6 resume_noirq=8") bad=1
+            completed++
+            step=idle ? "irqs" : "done"
         }
         idle && /shiba-dpm: irqs=/ {
-            restored++
-            if (counts!=1 || $0 != "PM: shiba-dpm: irqs=" irq[2] " masked=" irq[2] " unmasked=" irq[2]) bad=1
+            if (step!="irqs" || $0 != "PM: shiba-dpm: irqs=" irq[2] " masked=" irq[2] " unmasked=" irq[2]) bad=1
+            step=completed<=prior ? "restart" : "done"
         }
-        END {exit bad || reports!=expected || counts!=expected ||
-                  timers!=expected*idle || waits!=expected*idle || restored!=expected*idle}'
+        radio && /phosh Wi-Fi restart/ {
+            if (step!="restart" || $0!="shiba-wlan-host 13120000.pcie: phosh Wi-Fi restart after thaw") bad=1
+            step="begin"
+        }
+        END {exit bad || completed!=expected || step!=(expected==prior ? initial : "done")}'
 }
 devpm_link() {
     local udc=/sys/class/udc/11210000.usb
@@ -475,7 +496,7 @@ if ((power_wake)); then
     power_key
 fi
 guard
-if ((callbacks)); then callback_report 0; fi
+if ((callbacks && !wifi_resume)); then callback_report 0; fi
 if ((scsi)); then
     scsi_inventory
 fi
@@ -584,7 +605,7 @@ run_cycle() {
         # The watchdog preflight can take several seconds. Check again now.
         devpm_link
     fi
-    if ((callbacks)); then callback_report 0; fi
+    if ((callbacks && !wifi_resume)); then callback_report 0; fi
     if ((power_wake)); then
         power_key
         panel_mode 0
@@ -635,7 +656,7 @@ run_cycle() {
     if ((devpm)); then
         devpm_link
     fi
-    if ((callbacks)); then callback_report 1; fi
+    if ((callbacks)); then callback_report "$cycle"; fi
     if ((scsi)); then
         scsi_inventory
     fi

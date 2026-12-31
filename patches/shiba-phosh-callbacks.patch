@@ -181,12 +181,12 @@
 +	    shiba_dpm.noirq_calls || shiba_dpm.restore_calls ||
 +#endif
 +	    shiba_dpm.masked != shiba_dpm.irqs ||
-@@ -2711 +2871,4 @@
--#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
-+#ifdef CONFIG_SHIBA_PHOSH_NOIRQ_TEST
+@@ -2712 +2872,4 @@
+-	pr_info("shiba-dpm: noirq=%u restored=%u suspend_noirq=%u resume_noirq=%u\n",
 +#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
 +	pr_info("shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n");
 +#endif
++	pr_info("shiba-dpm: noirq=%u restored=%u suspend_noirq=%u resume_noirq=%u\n",
 --- a/drivers/i2c/busses/i2c-exynos5.c
 +++ b/drivers/i2c/busses/i2c-exynos5.c
 @@ -1289,0 +1290,3 @@

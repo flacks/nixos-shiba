@@ -212,6 +212,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   touchscreen and USB port controller both worked after resume.
   Two fresh boots also passed a [timed idle wake with these callbacks](docs/phosh.md#timer-wake-with-driver-callbacks).
   The primary timer woke the idle loop in about 208 ms on both boots.
+  The [combined Wi-Fi and driver callback test](docs/phosh.md#rejoining-wi-fi-after-driver-noirq-callbacks)
+  then completed six timer wakes on two USB boots. The Pixel stopped
+  Wi-Fi before each freeze, regained IPv4 in 16.16–16.40 seconds after
+  thaw and passed DNS and HTTPS on every wake.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

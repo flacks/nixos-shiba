@@ -2123,6 +2123,105 @@ complete radio shutdowns. Phosh stayed locked and wvkbd kept running.
 This test still requires initial USB setup and leaves suspend disabled
 on the installed system.
 
+### Rejoining Wi-Fi after driver noirq callbacks
+
+This temporary USB kernel combines the [driver callback checks](#timer-wake-with-driver-callbacks)
+with the [three-cycle Wi-Fi test](#running-three-wi-fi-sleep-cycles-without-ssh).
+The Pixel stops Wi-Fi and releases the PCIe host before each freeze.
+USB and storage stay powered. Keep the phone connected and leave the
+buttons alone throughout the run.
+
+Use the [station restart setup](#restarting-a-connected-station-around-phosh-idle)
+with the local traffic peer, private inputs and recovery image. Build
+the callback variant and check it against its own kernel configuration.
+
+```bash
+python3 -IB tests/phosh-callbacks.py "$linux"
+python3 -IB tests/phosh-freezer-unit.py
+python3 -IB tests/phosh-freezer-runner.py
+python3 -IB tests/wlan-standby.py
+python3 -IB tests/wlan-freezer-relay.py
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshWifiCallbacksKernel")
+python3 -IB tests/handheld-image.py --phosh-wifi-callbacks "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-wifi-callbacks --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-wifi-callbacks.img"
+```
+
+Start the private serial capture before booting over USB. Verify
+the temporary kernel, masked Wi-Fi startup service, locked desktop
+and idle radio. For a handset in the US, start the timer test with
+the same helper functions.
+
+```bash
+start_radio 1
+check_radio
+resume_station phosh-wifi-callbacks --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Require `armed` to be true and `power` to be false. The worker runs on
+the Pixel. Each cycle checks all six suspend callbacks before the
+interrupt timer, the 200 ms suspend-to-idle interval and the longer
+Power wake interval. The primary timer must wake the short interval.
+The seven-second fallback must wake the longer one. Pressing Power
+early stops the test after resume. The Power interrupt stays armed,
+leaving 13 device interrupts to mask and restore.
+
+Wait for three restarts in the serial capture and for the standby
+service to finish. Check the result before the final radio shutdown.
+
+```bash
+resume_station standby-result >"$capture.standby.json"
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 4
+python3 -IB tests/phosh-freezer.py --wifi-callbacks \
+  --standby-report "$capture.standby.json" "$capture"
+```
+
+Check all eight resume callbacks, both USI reports and interrupt
+restoration in every cycle. Require four complete radio shutdowns
+and a fresh network connection after each wake. Return to the
+installed system and verify normal startup and Wi-Fi there as well.
+
+#### Wi-Fi rejoin with driver callbacks on December 31
+
+Two fresh USB boots of the same image each completed three timer
+wakes. Wi-Fi rejoined and passed DNS and HTTPS after every wake.
+The idle column measures the longer wait with Power armed. The IPv4
+column starts when the kernel returns control to userspace and
+includes the storage and watchdog checks.
+
+| Boot | Wake | Idle (s) | Radio startup (s) | Association (s) | Thaw to IPv4 (s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | 1 | 7.200 | 2.87 | 6.25 | 16.16 |
+| 1 | 2 | 7.084 | 2.94 | 6.22 | 16.28 |
+| 1 | 3 | 7.236 | 3.00 | 6.30 | 16.40 |
+| 2 | 1 | 7.068 | 2.95 | 6.33 | 16.38 |
+| 2 | 2 | 7.204 | 2.96 | 6.28 | 16.38 |
+| 2 | 3 | 7.176 | 2.97 | 6.28 | 16.35 |
+
+Each cycle completed 708 devices, restored all 425 noirq entries and
+13 masked interrupts, and ran six suspend and eight resume callbacks.
+Both USI controllers retained their settings. No UFS commands ran
+while frozen. Phosh stayed locked. The shell and keyboard kept their
+process IDs. Serial and kernel log reports matched on both boots.
+
+After the third wake, the Pixel sent and received 423.4/440.3 Mbit/s
+on the first boot and 417.3/411.4 Mbit/s on the second. A separate
+forced reconnect added one transmit drop on the first boot and two
+on the second. All six traffic measurements, including those after
+the forced reconnects, left error and drop counters unchanged.
+
+The radio shut down cleanly four times on each boot, with balanced
+DMA counts and MSI restored. The test does not keep Wi-Fi associated
+during sleep or measure battery current. General suspend stays
+disabled on the installed kernel.
+
 ### Running thirty consecutive timer wakes
 
 Use the [station restart setup](#restarting-a-connected-station-around-phosh-idle)

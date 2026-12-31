@@ -3,7 +3,8 @@
 @@ -59 +59 @@
 -/* Only the immediate wired test can select driver noirq callbacks. */
 +/* Only wired tests with Wi-Fi off can select driver noirq callbacks. */
-@@ -2741,0 +2742,12 @@
+@@ -2742 +2742,13 @@
+-static int shiba_dpm_timer_wait(void)
 +/* Enter either timed wait only with the entire suspend pass complete. */
 +static bool shiba_dpm_wait_ready(void)
 +{
@@ -16,6 +17,7 @@
 +#endif
 +}
 +
++static int shiba_dpm_timer_wait(void)
 @@ -2749 +2761 @@
 -	if (shiba_dpm.masked != shiba_dpm.irqs || shiba_dpm.noirq_calls ||
 +	if (shiba_dpm.masked != shiba_dpm.irqs || !shiba_dpm_wait_ready() ||
