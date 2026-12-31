@@ -104,10 +104,12 @@ REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-
 ENDURANCE = "phosh-endurance"
 UNPLUGGED = "phosh-unplugged"
 CALLBACKS = "phosh-wifi-callbacks"
+CALLBACKS_POWER = "phosh-wifi-callbacks-power"
+FIRST_KEY = ("phosh-power-rejoin", CALLBACKS_POWER)
 ENDURANCE_ROUNDS = 30
 NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance", UNPLUGGED: "--wifi-unplugged",
-            CALLBACKS: "--wifi-callbacks"}
-STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED, CALLBACKS)
+            CALLBACKS: "--wifi-callbacks", CALLBACKS_POWER: "--wifi-callbacks-power"}
+STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE, UNPLUGGED, CALLBACKS, CALLBACKS_POWER)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
 
@@ -267,6 +269,8 @@ def preflight(station, number, phosh, *, detached=False):
     if phosh is not None:
         if phosh == ENDURANCE:
             require(detached)
+        elif phosh == CALLBACKS_POWER:
+            require(detached and number == 1)
         elif phosh in (UNPLUGGED, CALLBACKS):
             require(detached and number <= 3)
         elif phosh in REJOIN:
@@ -330,7 +334,7 @@ def run_round(station, locks, number, phosh, scripts, data, *, expected=None, st
     detached = expected is not None
     if detached:
         require((index, original) == expected)
-    power = detached and phosh == "phosh-power-rejoin"
+    power = detached and phosh in FIRST_KEY
     reader = side_key(scripts["keys"], power=True) if power else contextlib.nullcontext()
     with reader:
         station["stop"]()
@@ -621,18 +625,20 @@ def standby(boot, station, wifi, mode, locks, folder):
 def standby_rounds(boot, station, wifi, mode, locks, folder, stage):
     ready, result = folder / "ready", folder / "result"
     count = ENDURANCE_ROUNDS if mode == ENDURANCE else 3
-    timer = mode if mode in NUMBERED else "phosh-rejoin"
+    timer = mode if mode in (ENDURANCE, UNPLUGGED) else "phosh-rejoin"
+    if mode in (CALLBACKS, CALLBACKS_POWER):
+        timer = CALLBACKS
     freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
     rounds = [dict(freezer=freezer, keys=keys,
                    stop=public_script(folder / f"stop{i}").decode(),
                    start=public_script(folder / f"start{i+1}").decode()) for i in range(1, count + 1)]
     data = detached_inputs(boot, station, wifi, folder / "input")
-    first = "phosh-power-rejoin" if mode == "phosh-power-standby" else timer
+    first = {"phosh-power-standby": "phosh-power-rejoin", CALLBACKS_POWER: CALLBACKS_POWER}.get(mode, timer)
     preflight(station, 1, first, detached=True)
     current = station_state(station, 1, first)
     if first == UNPLUGGED:
         irq, baseline = unplug(ready, stage)
-    elif first == "phosh-power-rejoin":
+    elif first in FIRST_KEY:
         with side_key(keys, power=False):
             publish(ready, b"power\n")
     else:

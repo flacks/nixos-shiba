@@ -269,13 +269,14 @@ def report(raw, *, scsi=False, prepare=False, devpm=False, late=False, noirq=Fal
            callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, power_timeout=False,
            idle_cycles=False, thaw_pcie=False,
            thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycles=False, wifi_cycles_power=False,
-           wifi_callbacks=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
-    # Select the expected wakes independently of the capture. Wi-Fi with
-    # driver noirq callbacks permits only three consecutive timer fallbacks.
-    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power, wifi_callbacks,
-                 wifi_endurance, wifi_unplugged)) <= 1,
+           wifi_callbacks=False, wifi_callbacks_power=False, wifi_endurance=False, wifi_unplugged=False, standby=None):
+    # Each Power-first trial uses the same boot flags as its timer-only
+    # counterpart. Select the expected wakes independently of the capture.
+    require(sum((wifi_resume, wifi_resume_power, wifi_cycles, wifi_cycles_power,
+                 wifi_callbacks, wifi_callbacks_power, wifi_endurance, wifi_unplugged)) <= 1,
             "Ambiguous Wi-Fi resume outcome")
-    first_power = wifi_resume_power or wifi_cycles_power
+    first_power = wifi_resume_power or wifi_cycles_power or wifi_callbacks_power
+    wifi_callbacks = wifi_callbacks or wifi_callbacks_power
     wifi_resume = wifi_resume or wifi_resume_power
     wifi_cycles = wifi_cycles or wifi_cycles_power or wifi_endurance or wifi_unplugged
     wakes = 30 if wifi_endurance else 3
@@ -697,6 +698,8 @@ if __name__ == "__main__":
     profile.add_argument("--wifi-cycles", action="store_true", help="Require Wi-Fi restart after each timer wake")
     profile.add_argument("--wifi-callbacks", action="store_true",
                          help="Require noirq callbacks and Wi-Fi restart on all three timer wakes")
+    profile.add_argument("--wifi-callbacks-power", action="store_true",
+                         help="Require noirq callbacks and Wi-Fi restart on a Power wake then two timer wakes")
     profile.add_argument("--wifi-cycles-power", action="store_true",
                          help="Require Wi-Fi restart after each wake, Power first then two timers")
     profile.add_argument("--wifi-unplugged", action="store_true",
@@ -720,7 +723,7 @@ if __name__ == "__main__":
                                 thaw_pcie=args.thaw_pcie, thaw_wifi=args.thaw_wifi,
                                 wifi_resume=args.wifi_resume, wifi_resume_power=args.wifi_resume_power,
                                 wifi_cycles=args.wifi_cycles, wifi_cycles_power=args.wifi_cycles_power,
-                                wifi_callbacks=args.wifi_callbacks,
+                                wifi_callbacks=args.wifi_callbacks, wifi_callbacks_power=args.wifi_callbacks_power,
                                 wifi_endurance=args.wifi_endurance, wifi_unplugged=args.wifi_unplugged,
                                 standby=standby),
                          sort_keys=True))

@@ -216,6 +216,8 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   then completed six timer wakes on two USB boots. The Pixel stopped
   Wi-Fi before each freeze, regained IPv4 in 16.16–16.40 seconds after
   thaw and passed DNS and HTTPS on every wake.
+  A [Power wake followed by two timer wakes](docs/phosh.md#power-wake-with-driver-callbacks-and-wi-fi)
+  also passed. Wi-Fi regained IPv4 16.35 seconds after the first thaw.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)
   runs one unattended restart from the paired workstation. It requests

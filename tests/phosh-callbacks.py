@@ -111,7 +111,7 @@ static const unsigned int buses = BIT(SHIBA_AMBA) | BIT(SHIBA_ODM) | BIT(SHIBA_U
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
 enum { IRQ_COUNT = 13 };
 struct shiba_idle_report { bool fallback; };
-static bool armed;
+static bool armed, request_key;
 static unsigned int power_waits;
 #else
 enum { IRQ_COUNT = 14 };
@@ -295,8 +295,13 @@ static int shiba_dpm_power_wait(unsigned int irq, struct shiba_idle_report *repo
     assert(shiba_dpm_wait_ready() && waits == 1 && !power_waits);
     power_waits++;
     report->fallback = scenario != KEY_WAKE;
-    jiffies += scenario == OVERRUN ? 7501 : 7100;
+    jiffies += scenario == KEY_WAKE ? 3500 : scenario == OVERRUN ? 7501 : 7100;
     return scenario == POWER_ERROR ? -EIO : 0;
+}
+static bool shiba_phosh_power_requested(void)
+{
+    assert(held && armed && masked && power_waits == 1 && !calls[1]);
+    return request_key;
 }
 #define pm_wakeup_irq() 0
 #define pm_wakeup_pending() false
@@ -320,6 +325,7 @@ static void reset(void)
 #ifdef CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST
     assert(!armed);
     power_waits = 0;
+    request_key = false;
 #endif
     for (int i = 0; i < 2; i++)
         calls[i] = omit[i] = fail[i] = bind[i] = 0;
@@ -341,7 +347,8 @@ static void cycle(int result, unsigned int expected_holds)
     assert(!armed);
     if (!result)
         assert(power_waits == 1 && shiba_dpm.power_masked == IRQ_COUNT &&
-               shiba_dpm.deadline == 7100 && shiba_dpm.power.fallback);
+               shiba_dpm.deadline == (request_key ? 3500 : 7100) &&
+               shiba_dpm.power.fallback != request_key);
 #endif
 }
 
@@ -372,6 +379,14 @@ static void timed_failures(void)
         cycle(i == OVERRUN ? -ETIMEDOUT : -EIO, 1);
         assert(power_waits == (i != LATE_RESUME));
         assert(calls[1] == SHIBA_RESUME_MASK && shiba_dpm.unmasked == IRQ_COUNT);
+    }
+    for (int i = 0; i < 2; i++) {
+        reset();
+        request_key = true;
+        scenario = i ? KEY_WAKE : OK;
+        cycle(i ? 0 : -EIO, 1);
+        assert(power_waits == 1 && calls[1] == SHIBA_RESUME_MASK);
+        assert(shiba_dpm.unmasked == IRQ_COUNT);
     }
 #endif
 }

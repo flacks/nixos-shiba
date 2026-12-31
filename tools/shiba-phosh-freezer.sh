@@ -35,6 +35,10 @@ if (($#)); then
         wifi_cycle=$2
         wifi_endurance=1
         observe_reload=1
+    elif [[ $1 == --wifi-callbacks-power ]]; then
+        [[ $# == 3 && $2 == 1 && $3 == --observe-reload ]]
+        wifi_cycle=1
+        observe_reload=1
     elif [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power || $1 == --wifi-callbacks ]]; then
         if [[ $# == 3 && $3 == --observe-reload ]]; then
             observe_reload=1
@@ -50,7 +54,8 @@ if (($#)); then
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance|--wifi-unplugged|--wifi-callbacks)
+        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
+        --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -58,7 +63,7 @@ if (($#)); then
         --idle-loop|--callbacks-idle) idle_loop=1 ;&
         --irq-timer) irq_timer=1 ;&
         --callbacks|--noirq)
-            if [[ $1 == --callbacks || $1 == --callbacks-idle || $1 == --wifi-callbacks ]]; then callbacks=1; fi
+            if [[ $1 == --callbacks || $1 == --callbacks-idle || $1 == --wifi-callbacks || $1 == --wifi-callbacks-power ]]; then callbacks=1; fi
             noirq=1 ;&
         --late) late=1 ;&
         --devpm) devpm=1 ;&
@@ -367,7 +372,7 @@ callback_report() {
     # Each completed earlier Wi-Fi cycle must end in a radio restart.
     # The current cycle stops just before the worker is allowed to restart it.
     dmesg --kernel --notime --color=never | awk -v expected="$1" -v idle="$idle_loop" \
-        -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" '
+        -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" -v key="$wifi_resume_power" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -392,8 +397,10 @@ callback_report() {
         }
         /shiba-dpm: power_irq=/ {
             split($6, t, "=")
-            if (step!="power" || t[2] !~ /^[1-9][0-9]*$/ || t[2]<7000000 || t[2]>=7500000 ||
-                $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=1 returned_us=" t[2] " masked=13") bad=1
+            # Only a prior first wake may have either source.
+            timer = completed || (prior ? $5=="fallback=1" : !key)
+            if (step!="power" || !in_window(timer ? 7000000 : 250000, t[2], timer ? 7500000 : 7000000) ||
+                $0 != "PM: shiba-dpm: power_irq=" power " entered=1 fallback=" timer " returned_us=" t[2] " masked=13") bad=1
             step="callbacks"
         }
         /shiba-callbacks:/ {
@@ -635,7 +642,11 @@ run_cycle() {
     printf '2000\n' >"$limit"
     [[ $(<"$limit") == 2000 ]]
     if [[ -n $wifi_cycle ]]; then
-        printf 'freeze-%d\n' "$cycle" >"$endpoint"
+        if ((callbacks && wifi_resume_power)); then
+            printf 'freeze-1-power\n' >"$endpoint"
+        else
+            printf 'freeze-%d\n' "$cycle" >"$endpoint"
+        fi
         read -r thaw_uptime _ </proc/uptime
         [[ $thaw_uptime =~ ^[0-9]+\.[0-9]{2}$ ]]
     elif ((idle_cycles)); then

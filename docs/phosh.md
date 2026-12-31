@@ -2128,8 +2128,8 @@ on the installed system.
 This temporary USB kernel combines the [driver callback checks](#timer-wake-with-driver-callbacks)
 with the [three-cycle Wi-Fi test](#running-three-wi-fi-sleep-cycles-without-ssh).
 The Pixel stops Wi-Fi and releases the PCIe host before each freeze.
-USB and storage stay powered. Keep the phone connected and leave the
-buttons alone throughout the run.
+USB and storage stay powered. Keep the phone connected. Use a fresh
+USB boot for each run. Leave the buttons alone for the timer control.
 
 Use the [station restart setup](#restarting-a-connected-station-around-phosh-idle)
 with the local traffic peer, private inputs and recovery image. Build
@@ -2166,8 +2166,8 @@ Require `armed` to be true and `power` to be false. The worker runs on
 the Pixel. Each cycle checks all six suspend callbacks before the
 interrupt timer, the 200 ms suspend-to-idle interval and the longer
 Power wake interval. The primary timer must wake the short interval.
-The seven-second fallback must wake the longer one. Pressing Power
-early stops the test after resume. The Power interrupt stays armed,
+In the timer control, the seven-second fallback must wake the longer
+interval on all three cycles. The Power interrupt stays armed,
 leaving 13 device interrupts to mask and restore.
 
 Wait for three restarts in the serial capture and for the standby
@@ -2187,6 +2187,32 @@ Check all eight resume callbacks, both USI reports and interrupt
 restoration in every cycle. Require four complete radio shutdowns
 and a fresh network connection after each wake. Return to the
 installed system and verify normal startup and Wi-Fi there as well.
+
+#### Waking the first cycle with Power
+
+Boot the same image again and repeat the startup checks. After
+`start_radio 1` and `check_radio`, use this command in place of the
+timer control.
+
+```bash
+resume_station phosh-wifi-callbacks-power --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Once both `armed` and `power` are true, press and release Volume Up
+within ten minutes. Wait for the lit lock screen to go dark, count
+three seconds, hold Power for half a second and release it. Leave
+the next two cycles to the timer. Follow the same result, traffic,
+reconnect and shutdown steps. For the serial report use
+`--wifi-callbacks-power` in place of `--wifi-callbacks` and keep
+`--standby-report`.
+
+Only the first cycle accepts `freeze-1-power`. It requires a Power
+wake at least 250 ms into the longer wait and before seven seconds.
+The fallback timer still brings Linux back if the press is missed.
+On any wake source mismatch the kernel resumes the devices and
+refuses to restart the radio. Return to the installed kernel even
+if a check fails.
 
 #### Wi-Fi rejoin with driver callbacks on December 31
 
@@ -2221,6 +2247,44 @@ The radio shut down cleanly four times on each boot, with balanced
 DMA counts and MSI restored. The test does not keep Wi-Fi associated
 during sleep or measure battery current. General suspend stays
 disabled on the installed kernel.
+
+#### Power wake with driver callbacks and Wi-Fi
+
+On December 31 the updated image passed the three-timer control,
+then a Power wake and two timer wakes on a fresh USB boot. Volume Up
+started the second run. The Power button woke the idle loop after
+3.804 seconds and the lock screen returned. Linux counted one press
+and release for each button. Both subsequent cycles waited for the
+fallback timer.
+
+| Boot | Cycle | Wake source | Idle (s) | Thaw to IPv4 (s) |
+| --- | ---: | --- | ---: | ---: |
+| Control | 1 | Timer | 7.116 | 16.28 |
+| Control | 2 | Timer | 7.024 | 16.26 |
+| Control | 3 | Timer | 7.228 | 16.47 |
+| Power test | 1 | Power | 3.804 | 16.35 |
+| Power test | 2 | Timer | 7.192 | 16.36 |
+| Power test | 3 | Timer | 7.224 | 16.41 |
+
+All six cycles passed DNS and HTTPS. Each ran six suspend and eight
+resume callbacks, restored 425 noirq entries and unmasked all 13
+device interrupts. Storage issued no commands while frozen. Phosh
+stayed locked and both the shell and keyboard kept their process IDs.
+The serial and kernel logs produced identical reports.
+
+Keep the worker report for replay. After Power woke the Pixel, radio
+startup began 1.88 seconds after thaw with 47 seconds left on the
+watchdog. The worker observed the first reload at 4.92 seconds.
+The report supplies the timing needed to verify that overlap against
+the kernel samples. Replaying this capture alone fails the stricter
+check that expects a reload before startup.
+
+After the third wake the Pixel sent and received 403.7/437.0 Mbit/s
+on the control boot and 419.1/417.8 Mbit/s on the Power test boot.
+Each forced reconnect added one transmit drop. The following traffic
+tests reached 414.7/409.7 and 406.8/403.4 Mbit/s respectively. Neither
+the transfers before reconnect nor those after it added drops or
+errors.
 
 ### Running thirty consecutive timer wakes
 

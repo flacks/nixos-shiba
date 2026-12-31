@@ -71,7 +71,7 @@ model_wake() {
             first-cycle) cycle=2 ;;
         esac
         echo "34: 3 0 0 0 0 0 0 0 $((4+delta)) gpio-keys: KEY_POWER" >./proc/interrupts
-    elif [[ $1 == 2 && $MODE == second-key ]]; then
+    elif [[ $1 == 2 && $MODE == second-key || $1 == 3 && $MODE == third-key ]]; then
         fallback=0 elapsed=3500000
     elif [[ $1 == 3 && $MODE == third-early ]]; then
         elapsed=6999999
@@ -241,14 +241,16 @@ printf() {
         ln -s "$PWD/$driver" "$port/driver" || return 1
         echo probe >>ops
     fi
-    if [[ $1 == 'freeze\n' || $1 == 'freeze-%d\n' ]]; then
+    if [[ $1 == 'freeze\n' || $1 == 'freeze-%d\n' || $1 == 'freeze-1-power\n' ]]; then
         echo "trigger $(<"$limit")" >>ops
         [[ $MODE != failure ]] || return 73
         if ((callbacks && !wifi_resume)); then cat reports >>kernel-log; fi
-        if [[ $1 == 'freeze-%d\n' ]]; then
-            echo "$2" >>cycles
-            if ((wifi_resume)); then model_wake "$2"; fi
-            if [[ $2 == 2 ]]; then
+        if [[ $1 != 'freeze\n' ]]; then
+            local number=1
+            if [[ $1 == 'freeze-%d\n' ]]; then number=$2; fi
+            echo "$number" >>cycles
+            if ((wifi_resume)); then model_wake "$number"; fi
+            if [[ $number == 2 ]]; then
                 case $MODE in
                     second-error) return 73 ;;
                     second-power) echo '34: 1 0 0 0 0 0 0 0 0 gpio-keys: KEY_POWER' >./proc/interrupts ;;
@@ -689,9 +691,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     if wifi_cycle:
         args = ["--wifi-cycles-power" if wifi_resume_power else "--wifi-cycles", str(wifi_cycle)]
         if callbacks or mode == "callbacks-on-cycles":
-            args[0] = "--wifi-callbacks"
-            if mode == "callbacks-power":
-                args[0] = "--wifi-callbacks-power"
+            args[0] = "--wifi-callbacks-power" if wifi_resume_power else "--wifi-callbacks"
             if mode == "cycles-on-callbacks":
                 args[0] = "--wifi-cycles"
             if mode == "power-on-callbacks":
@@ -778,7 +778,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
     if idle_cycles:
         first = mode.startswith("first-")
         second = mode.startswith("second-") and mode not in ("second-alert", "second-usb")
-        third = mode in ("third-watchdog", "third-early")
+        third = mode in ("third-watchdog", "third-early", "third-key")
         final = mode.startswith("final-")
         if wifi_cycle:
             count = int(triggered or final or first or second or third)
@@ -788,6 +788,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             completed = 3 if mode == "success" or pcie_run or final else 2 if third else int(second)
         assert (root / "cycles").read_text().splitlines() == cycles[:count], (mode, proc)
         endpoint = "" if not count or mode == "second-error" else f"freeze-{cycles[count-1]}\n"
+        if count and callbacks and wifi_resume_power:
+            endpoint = "freeze-1-power\n"
         if mode == "missing-endpoint":
             assert not (root / ENDPOINT).exists()
         else:
@@ -918,25 +920,47 @@ for number, key, prior, cases in (
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), wifi_cycle=number, wifi_resume_power=key, prior_power=prior)
 
-# The callback profile always waits for the timer, including in the first round.
+# The callback profile can request Power only on the first round.
 for number in (1, 2, 3):
     for observe in (False, True):
         with tempfile.TemporaryDirectory() as tmp:
             test("success", Path(tmp), wifi_cycle=number, callbacks=True, observe_reload=observe)
+        if number > 1:
+            with tempfile.TemporaryDirectory() as tmp:
+                test("success", Path(tmp), wifi_cycle=number, callbacks=True, observe_reload=observe, prior_power=True)
+for mode in ("success", *physical_only, "first-wrong-irq", "first-not-entered", "first-duplicate", "first-missing",
+             "missing-number", "extra-number", "invalid-number-01", "duplicate-observe", "final-power",
+             "missing-callbacks-tag", "missing-callbacks-config", "power-on-callbacks"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, callbacks=True, wifi_resume_power=True, observe_reload=True)
+with tempfile.TemporaryDirectory() as tmp:
+    test("missing-observe", Path(tmp), wifi_cycle=1, callbacks=True, wifi_resume_power=True)
+for number in (2, 3):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("key-after-first", Path(tmp), wifi_cycle=number, callbacks=True, wifi_resume_power=True, observe_reload=True)
 for mode in (*callbacks_only, *timer_only, *idle_only, "missing-round-config", "missing-round-tag",
              "missing-power-config", "missing-power-tag", "unexpected-endurance-config", "unexpected-endurance-tag",
              "unexpected-unplugged-config", "unexpected-unplugged-tag", "missing-number", "extra-number",
-             "invalid-number-0", "invalid-number-01", "invalid-number-4", "duplicate-observe", "callbacks-power",
+             "invalid-number-0", "invalid-number-01", "invalid-number-4", "duplicate-observe",
              "cycles-on-callbacks", "power-on-callbacks", "first-key", "first-extra-edge", "first-missing",
              "first-duplicate", "first-not-entered", "first-cycle", "first-wrong-irq", "first-short", "final-lock"):
     with tempfile.TemporaryDirectory() as tmp:
         test(mode, Path(tmp), wifi_cycle=1, callbacks=True, observe_reload=True)
 with tempfile.TemporaryDirectory() as tmp:
     test("callbacks-on-cycles", Path(tmp), wifi_cycle=1)
-for mode in ("prior-power", "prior-second-key", "prior-missing", "prior-duplicate", "prior-no-restart",
-             "prior-out-of-order", "prior-time", "prior-irq", "third-early", "final-power"):
+for mode in ("prior-second-key", "prior-missing", "prior-duplicate", "prior-no-restart",
+             "prior-out-of-order", "prior-time", "prior-irq", "third-early", "third-key", "final-power"):
     with tempfile.TemporaryDirectory() as tmp:
-        test(mode, Path(tmp), wifi_cycle=3, callbacks=True, prior_power=mode == "prior-power")
+        test(mode, Path(tmp), wifi_cycle=3, callbacks=True)
+for mode in ("prior-source", "prior-time", "prior-irq", "prior-out-of-order", "prior-no-restart",
+             "second-key", "second-power"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=2, callbacks=True, prior_power=True)
+for old, new in (("returned_us=3500000", "returned_us=7000000"),
+                 ("fallback=0 returned_us=3500000", "fallback=1 returned_us=3500000")):
+    with tempfile.TemporaryDirectory() as tmp:
+        stale = prior_wakes(3, True, "", callbacks=True).replace(old, new, 1)
+        test("bad-history", Path(tmp), wifi_cycle=3, callbacks=True, override={"kernel-log": stale})
 for field, bad in (("timer", ""), ("timer", TIMER), ("timer", WIFI_TIMER * 2),
                    ("reports", WIFI_REPORT.replace("buses=4/4", "buses=3/4")),
                    ("reports", WIFI_REPORT.replace("resume_noirq=8", "resume_noirq=7")),
@@ -1093,4 +1117,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases, *unexpected):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified 21 profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified 22 profiles, noirq callbacks, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

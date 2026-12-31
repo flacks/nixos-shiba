@@ -15,8 +15,8 @@ import tempfile
 MODEL = Path(__file__).resolve().with_name("wlan-reference") / "phosh-freezer-model.c"
 
 
-def prepare(kernel, work):
-    drivers = kernel / "drivers/soc/samsung"
+def prepare(kernel, work, prepared):
+    drivers = (prepared or kernel) / "drivers/soc/samsung"
     kconfig = (drivers / "Kconfig").read_text()
     assert re.search(r"^config SHIBA_UFS_FREEZER_TEST\s+def_bool "
                      r"SHIBA_WLAN_FREEZER_TEST \|\| SHIBA_PHOSH_FREEZER_TEST$", kconfig, re.M)
@@ -40,15 +40,23 @@ def prepare(kernel, work):
                                      wifi_cycles[1], re.M)
     endurance = re.search(r"^config SHIBA_PHOSH_WIFI_ENDURANCE_TEST\n(.*?)(?=^\S)",
                           kconfig, re.M | re.S)
-    assert endurance and re.search(r"^\s*bool .*\n\s*depends on SHIBA_PHOSH_WIFI_CYCLES_TEST$",
-                                   endurance[1], re.M)
+    if not prepared or endurance:
+        assert endurance and re.search(r"^\s*bool .*\n\s*depends on SHIBA_PHOSH_WIFI_CYCLES_TEST$",
+                                       endurance[1], re.M)
+    callbacks = re.search(r"^config SHIBA_PHOSH_CALLBACKS_TEST\n(.*?)(?=^\S)", kconfig, re.M | re.S)
+    # The numbered parser is compiled for IDLE_CYCLES, which depends on POWER_WAKE.
+    assert callbacks and re.search(r"^\s*depends on !SHIBA_PHOSH_POWER_WAKE_TEST \|\| "
+                                   r"SHIBA_PHOSH_WIFI_CYCLES_TEST$", callbacks[1], re.M)
     awake = re.search(r"^config SHIBA_WLAN_AWAKE_TEST\n(.*?)(?=^\S)", kconfig, re.M | re.S)
     assert awake and ("depends on !SHIBA_PHOSH_FREEZER_TEST || "
                       "(SHIBA_PHOSH_IDLE_CYCLES_TEST && !SHIBA_PHOSH_THAW_PCIE_TEST)") in awake[1]
     assert re.search(r"^config SHIBA_PHOSH_FREEZER_TEST\n[^\n]*\n\s*depends on SHIBA_WLAN_CLIENT\b",
                      kconfig, re.M)
     host = (drivers / "shiba-wlan-host.h").read_text()
-    phy = (drivers / "shiba-wlan-pcie-snapshot.c").read_text()
+    phy = (kernel / "drivers/soc/samsung/shiba-wlan-pcie-snapshot.c").read_text()
+    helpers = (kernel / "lib/string_helpers.c").read_text()
+    streq = re.search(r"^bool sysfs_streq\(.*?^\}", helpers, re.M | re.S)
+    assert streq
     isolated = re.search(r"^#define SHIBA_PHY_ISOLATED\s+0x[0-9a-fA-F]+$", phy, re.M)
     assert isolated
     begin = host.index("int shiba_wlan_client_begin(")
@@ -62,16 +70,18 @@ def prepare(kernel, work):
 
     # Keep the guards around the real members, methods and sysfs registration.
     (work / "host.h").write_text(
-        isolated[0] + "\n" + section("struct shiba_host {", "\n};")
+        isolated[0] + "\n" + streq[0] + "\n" + section("struct shiba_host {", "\n};")
         + host[host.index("static bool shiba_host_active("):host.index("static int shiba_host_stop(")]
         + section("static int shiba_host_start(", "static DEVICE_ATTR_WO(link);"))
     (work / "freezer.h").write_text(
         section("static DEVICE_ATTR_ADMIN_RO(chip_id);", "ATTRIBUTE_GROUPS(shiba_host);"))
+    return bool(endurance)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kernel", type=Path, help="Linux source tree with the Phosh freezer trial")
+    parser.add_argument("--prepared", type=Path, help="Use the Nix-prepared Kconfig and WLAN host header")
     args = parser.parse_args()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     cc = shlex.split(os.environ.get("HOSTCC", "cc"))
@@ -79,7 +89,10 @@ def main():
              "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        prepare(args.kernel, work)
+        has_endurance = prepare(args.kernel, work, args.prepared)
+        if not has_endurance:
+            # The short Nix patch stack uses a literal three-round limit.
+            flags.append("-DSHIBA_PHOSH_IDLE_CYCLES=3U")
         freezer = ["-DCONFIG_SHIBA_PHOSH_FREEZER_TEST=1", "-DCONFIG_SHIBA_UFS_FREEZER_TEST=1",
                    "-DCONFIG_FREEZER=1"]
         power = freezer + ["-DCONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=1"]
@@ -88,8 +101,12 @@ def main():
         wifi = pcie + ["-DCONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=1"]
         resume = cycles + ["-DCONFIG_SHIBA_WLAN_AWAKE_TEST=1", "-DCONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=1"]
         wifi_cycles = resume + ["-DCONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=1"]
-        endurance = wifi_cycles + ["-DCONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=1"]
-        for variant in ([], freezer, power, cycles, pcie, wifi, resume, wifi_cycles, endurance):
+        callbacks = ["-DCONFIG_SHIBA_PHOSH_CALLBACKS_TEST=1"]
+        variants = [[], freezer, freezer + callbacks, power, cycles, pcie, wifi, resume,
+                    wifi_cycles, wifi_cycles + callbacks]
+        if has_endurance:
+            variants.append(wifi_cycles + ["-DCONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=1"])
+        for variant in variants:
             binary = work / "model"
             subprocess.run([*cc, *flags, *variant, "-I", work, MODEL, "-o", binary], check=True)
             subprocess.run([binary], check=True, timeout=15)

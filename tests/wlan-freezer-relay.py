@@ -365,7 +365,7 @@ class FreezerRelay(unittest.TestCase):
                 self.assertIn('flock -n "$2"', script)
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
-    def individual_wakes(self, number, *, callbacks=False, endurance=False, unplugged=False):
+    def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False):
         self.phosh_setup()
         config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
         flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
@@ -374,6 +374,8 @@ class FreezerRelay(unittest.TestCase):
             flags += b" shiba.phosh_callbacks=1"
             with (self.root / "Image").open("ab") as image:
                 image.write(b"shiba-callbacks: pmu=1/1 i2c=1/1 usi=2 buses=4/4\n")
+                if callback_power:
+                    image.write(b"freeze-1-power\0")
         if endurance:
             config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
             flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
@@ -407,16 +409,17 @@ class FreezerRelay(unittest.TestCase):
             self.assertIn("rmdir /run/shiba-phosh-thawed", start)
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
-    def standby(self, power=False, mode=None, *, callbacks=False, endurance=False, unplugged=False):
+    def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False):
         cycles = 30 if endurance else 3
-        self.individual_wakes(1, callbacks=callbacks, endurance=endurance, unplugged=unplugged)
+        options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged)
+        self.individual_wakes(1, **options)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
         self.base.write("state", b"inactive\n")
         self.folder = self.root / "run/shiba-standby"
         action = "phosh-power-standby" if power else "phosh-standby"
         if callbacks:
-            action = "phosh-wifi-callbacks"
+            action = "phosh-wifi-callbacks-power" if power else "phosh-wifi-callbacks"
         if endurance:
             action = "phosh-endurance"
         expected = {"armed": True, "power": power}
@@ -438,7 +441,7 @@ class FreezerRelay(unittest.TestCase):
         self.assertEqual((self.folder / "keys").read_bytes(),
                          (fixture["TOOLS"] / "shiba-side-keys.pl").read_bytes())
         self.get.reset_mock()
-        self.individual_wakes(cycles + 1, callbacks=callbacks, endurance=endurance, unplugged=unplugged)
+        self.individual_wakes(cycles + 1, **options)
         self.args.round = None
         self.record = self.folder / "result"
         self.rows = b"1100 0 700 3000 9800 1500 9000 42\n" * cycles
@@ -460,8 +463,37 @@ class FreezerRelay(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.standby(mode=b"power\n", callbacks=True)
 
+    def test_callbacks_power_first(self):
+        self.standby(power=True, callbacks=True, callback_power=True)
+        report = self.cycle("standby-result")
+        self.assertTrue(report["power"])
+        self.assertEqual(len(report["cycles"]), 3)
+        self.assertNotIn("unplugged", report)
+        image = self.root / "Image"
+        base = image.read_bytes().removesuffix(b"freeze-1-power\0")
+        for marker in (b"", b"freeze-1-power", b"freeze-1-power\0" * 2):
+            image.write_bytes(base + marker)
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.get.assert_not_called()
+
+    def test_callbacks_power_capable_timer(self):
+        self.standby(callbacks=True, callback_power=True)
+        self.assertFalse(self.cycle("standby-result")["power"])
+        self.get.assert_not_called()
+
+    def test_callbacks_power_wrong_arm(self):
+        with self.assertRaises(ValueError):
+            self.standby(power=True, mode=b"timer\n", callbacks=True, callback_power=True)
+
+    def test_callbacks_power_old_image(self):
+        with self.assertRaises(ValueError):
+            self.standby(power=True, callbacks=True)
+        self.get.assert_not_called()
+        self.assertFalse(self.folder.exists())
+
     def test_callbacks_boot_checks(self):
-        self.individual_wakes(1, callbacks=True)
+        self.individual_wakes(1, callbacks=True, callback_power=True)
         self.args.round = None
         cmdline = self.root / "proc/cmdline"
         flags = cmdline.read_bytes().strip()
@@ -469,12 +501,14 @@ class FreezerRelay(unittest.TestCase):
             for invalid in (flags.replace(key, b""), flags + b" " + key, flags.replace(key, key[:-2]),
                             flags.replace(key, key[:-1] + b"0")):
                 cmdline.write_bytes(invalid + b"\n")
-                with self.subTest(flags=invalid), self.assertRaises(ValueError):
-                    self.cycle("phosh-wifi-callbacks")
+                for action in ("phosh-wifi-callbacks", "phosh-wifi-callbacks-power"):
+                    with self.subTest(flags=invalid, action=action), self.assertRaises(ValueError):
+                        self.cycle(action)
         for extra in (b"shiba.phosh_wifi_endurance=1", b"shiba.phosh_wifi_unplugged=1"):
             cmdline.write_bytes(flags + b" " + extra + b"\n")
-            with self.subTest(extra=extra), self.assertRaises(ValueError):
-                self.cycle("phosh-wifi-callbacks")
+            for action in ("phosh-wifi-callbacks", "phosh-wifi-callbacks-power"):
+                with self.subTest(extra=extra, action=action), self.assertRaises(ValueError):
+                    self.cycle(action)
         self.individual_wakes(1)
         self.args.round = None
         cmdline.write_bytes(flags + b"\n")

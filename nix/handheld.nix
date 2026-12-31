@@ -361,6 +361,7 @@ rec {
       patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks.patch}
       patch -p1 --fuzz=0 < ${../patches/shiba-phosh-callbacks-idle.patch}
       patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-callbacks.patch}
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-power.patch}
       bash scripts/config --enable SHIBA_PHOSH_CALLBACKS_TEST
       make "''${kernelMakeFlags[@]}" olddefconfig
       grep -Fxq CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=y .config

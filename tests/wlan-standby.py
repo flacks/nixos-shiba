@@ -154,7 +154,7 @@ class Standby(unittest.TestCase):
             if self.rounds == 30:
                 b.phosh = "phosh-endurance"
             if self.callbacks:
-                b.phosh = "phosh-wifi-callbacks"
+                b.phosh = "phosh-wifi-callbacks-power" if self.power and b.number == 1 else "phosh-wifi-callbacks"
             if self.unplugged:
                 b.phosh = "phosh-unplugged"
                 self.assertEqual(json.loads(self.snapshot.read_bytes())["settle_ms"], 8000)
@@ -223,7 +223,7 @@ class Standby(unittest.TestCase):
         if self.rounds == 30:
             mode = "phosh-endurance"
         if self.callbacks:
-            mode = "phosh-wifi-callbacks"
+            mode = "phosh-wifi-callbacks-power" if self.power else "phosh-wifi-callbacks"
         if self.unplugged:
             mode = "phosh-unplugged"
         try:
@@ -257,6 +257,19 @@ class Standby(unittest.TestCase):
     def test_callbacks(self):
         self.callbacks = True
         self.exercise()
+
+    def test_callbacks_power(self):
+        self.callbacks = self.power = True
+        self.exercise()
+
+    def test_callbacks_power_wrong_round(self):
+        with self.assertRaises(ValueError):
+            self.worker["preflight"](self.station.station, 2, "phosh-wifi-callbacks-power", detached=True)
+
+    def test_callbacks_power_extra_key(self):
+        self.callbacks = self.power = True
+        self.fail_at("extra-key", 1)
+        self.assertNotIn("radio-start", self.station.history)
 
     def test_callbacks_abort_before_radio_restart(self):
         self.callbacks = True

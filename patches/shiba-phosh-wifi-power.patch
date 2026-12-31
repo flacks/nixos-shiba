@@ -1,0 +1,66 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -2813,2 +2813,2 @@
+-	/* Never advance the numbered radio test on an early key wake. */
+-	if (!ret && !shiba_dpm.power.fallback)
++	/* A timer cannot satisfy a key request or vice versa. */
++	if (!ret && shiba_dpm.power.fallback == shiba_phosh_power_requested())
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -536,2 +536,2 @@
+-	  With the Power IRQ armed, require a timer wake on each of the
+-	  three Wi-Fi cycles before allowing the radio to restart.
++	  The first Wi-Fi cycle can request a Power wake instead of the
++	  timer. Check the source before allowing the radio to restart.
+--- a/drivers/soc/samsung/shiba-wlan-host.h
++++ b/drivers/soc/samsung/shiba-wlan-host.h
+@@ -8,0 +9 @@
++#include <linux/soc/samsung/shiba-noirq.h>
+@@ -1019,0 +1021,11 @@
++#if defined(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST) && defined(CONFIG_SHIBA_PHOSH_CALLBACKS_TEST)
++/* Only the synchronous freezer can select the wake source for this pass. */
++static bool shiba_key_requested;
++
++bool shiba_phosh_power_requested(void)
++{
++	lockdep_assert_held(&system_transition_mutex);
++	return shiba_key_requested;
++}
++#endif
++
+@@ -1028,0 +1041,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
++	bool power;
++#endif
+@@ -1034,4 +1049,13 @@
+-	if (len != 9 || memcmp(buf, "freeze-", 7) || buf[8] != '\n' ||
+-	    buf[7] < '1' || buf[7] > '3')
+-		return -EINVAL;
+-	cycle = buf[7] - '0';
++#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
++	power = len == sizeof("freeze-1-power") && buf[len - 1] == '\n' &&
++		sysfs_streq(buf, "freeze-1-power");
++	if (power) {
++		cycle = 1;
++	} else
++#endif
++	{
++		if (len != 9 || memcmp(buf, "freeze-", 7) || buf[8] != '\n' ||
++		    buf[7] < '1' || buf[7] > '3')
++			return -EINVAL;
++		cycle = buf[7] - '0';
++	}
+@@ -1062,0 +1087,3 @@
++#if defined(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST) && defined(CONFIG_SHIBA_PHOSH_CALLBACKS_TEST)
++	shiba_key_requested = power;
++#endif
+@@ -1063,0 +1091,3 @@
++#if defined(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST) && defined(CONFIG_SHIBA_PHOSH_CALLBACKS_TEST)
++	shiba_key_requested = false;
++#endif
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -19,0 +20,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_CALLBACKS_TEST
++bool shiba_phosh_power_requested(void);
++#endif
