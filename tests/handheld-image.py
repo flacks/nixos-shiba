@@ -10,10 +10,11 @@ import subprocess
 import sys
 import tempfile
 
+wifi_trials = ("--phosh-wifi-resume", "--phosh-wifi-cycles", "--phosh-wifi-endurance")
 profiles = ("--v4", "--maintenance", "--keymint", "--keymint-test", "--reconnect", "--auto-reconnect", "--wlan-keys",
             "--phosh-freezer", "--phosh-scsi", "--phosh-prepare", "--phosh-devpm", "--phosh-late", "--phosh-noirq",
             "--phosh-irq-timer", "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
-            "--phosh-thaw-pcie", "--phosh-thaw-wifi", "--phosh-wifi-resume", "--phosh-wifi-cycles",
+            "--phosh-thaw-pcie", "--phosh-thaw-wifi", *wifi_trials,
             "--ufs-ready", "--ufs-geometry", "--storage-probe", "--storage-first", "--storage-counter", "--storage-third", "--storage-last", "--storage-pair", "--storage-walk", "--storage-open", "--storage-missing", "--storage-fallback", "--storage-ready", "--storage-generate", "--storage-follow", "--keymint-stage", "--development-root", "--gauge", "--side-keys", "--wlan-phy-test", "--wlan-retain-test", "--wlan-release-test", "--wlan-pci-test", "--wlan-host", "--wlan-transport", "--wlan-msi-preflight", "--wlan-attach", "--wlan-client", "--wlan-awake", "--wlan-freezer", "--wlan-slab")
 mode = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] in profiles else None
 profile_name = mode
@@ -25,7 +26,8 @@ attach = mode == "--wlan-attach"
 slab = mode == "--wlan-slab"
 phosh_thaw_wifi = mode == "--phosh-thaw-wifi"
 phosh_thaw_pcie = mode == "--phosh-thaw-pcie" or phosh_thaw_wifi
-phosh_wifi_cycles = mode == "--phosh-wifi-cycles"
+phosh_wifi_endurance = mode == "--phosh-wifi-endurance"
+phosh_wifi_cycles = mode == "--phosh-wifi-cycles" or phosh_wifi_endurance
 phosh_wifi_resume = mode == "--phosh-wifi-resume" or phosh_wifi_cycles
 phosh_idle_cycles = mode == "--phosh-idle-cycles" or phosh_thaw_pcie or phosh_wifi_resume
 phosh_power_wake = mode == "--phosh-power-wake" or phosh_idle_cycles
@@ -72,8 +74,7 @@ def pack(dest, expected=None, *, profile=profile_name, defer_wifi=None, boot_wif
         defer_wifi = profile in ("--wlan-keys", "--phosh-freezer", "--phosh-scsi", "--phosh-prepare",
                                  "--phosh-devpm", "--phosh-late", "--phosh-noirq", "--phosh-irq-timer",
                                  "--phosh-idle-loop", "--phosh-power-wake", "--phosh-idle-cycles",
-                                 "--phosh-thaw-pcie", "--phosh-thaw-wifi", "--phosh-wifi-resume",
-                                 "--phosh-wifi-cycles")
+                                 "--phosh-thaw-pcie", "--phosh-thaw-wifi", *wifi_trials)
     if defer_wifi:
         cmd.append("--defer-wifi")
     if boot_wifi:
@@ -159,15 +160,14 @@ with tempfile.TemporaryDirectory() as tmp:
                       "--phosh-irq-timer", "--phosh-noirq", "--phosh-late", "--phosh-devpm", "--phosh-prepare",
                       "--phosh-scsi", "--phosh-freezer", "--wlan-keys", "--wlan-client", "--wlan-awake"):
             pack(dest, "not allowed with argument", profile="--phosh-thaw-wifi", extra=(other,))
-        for restart in ("--phosh-wifi-resume", "--phosh-wifi-cycles"):
+        for index, restart in enumerate(wifi_trials):
             pack(dest, f"{restart} requires --defer-wifi", profile=restart, defer_wifi=False)
             pack(dest, "--boot-wifi requires --wlan-keys", profile=restart, defer_wifi=False, boot_wifi=True)
             for other in ("--phosh-thaw-wifi", "--phosh-thaw-pcie", "--phosh-idle-cycles", "--phosh-power-wake",
                           "--phosh-idle-loop", "--phosh-irq-timer", "--phosh-noirq", "--phosh-late", "--phosh-devpm",
                           "--phosh-prepare", "--phosh-scsi", "--phosh-freezer", "--wlan-keys", "--wlan-client",
-                          "--wlan-awake", "--wlan-freezer"):
+                          "--wlan-awake", "--wlan-freezer", *wifi_trials[:index]):
                 pack(dest, "not allowed with argument", profile=restart, extra=(other,))
-        pack(dest, "not allowed with argument", profile="--phosh-wifi-cycles", extra=("--phosh-wifi-resume",))
         if phosh_freezer:
             pack(dest, "Unexpected v4 settings", profile="--wlan-keys", defer_wifi=False, boot_wifi=True)
         if wlan_keys:
@@ -219,17 +219,28 @@ with tempfile.TemporaryDirectory() as tmp:
         pack(dest, "Unexpected v4 kernel release", kernel=altered)
         shutil.copyfile(kernel / "kernelrelease", altered / "kernelrelease")
         if phosh_wifi_resume:
-            # Both profiles have the same symbols and log strings. Switching the
+            # The profiles share symbols and log strings. Switching the
             # external config alone must fail the embedded config check.
-            setting = "CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
-            assert config.splitlines(keepends=True).count(setting) == int(phosh_wifi_cycles)
-            other = "--phosh-wifi-resume" if phosh_wifi_cycles else "--phosh-wifi-cycles"
-            without_cycles = config.replace(setting, "")
-            (altered / "config").write_text(without_cycles if phosh_wifi_cycles else config + setting)
-            pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
-            for value in ("n", "m", "y "):
-                (altered / "config").write_text(without_cycles + f"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST={value}\n")
-                pack(dest, "Unexpected v4 settings", kernel=altered)
+            settings = ("CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n", "CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\n")
+            resume_config = config
+            for setting, required in zip(settings, (phosh_wifi_cycles, phosh_wifi_endurance), strict=True):
+                assert config.splitlines(keepends=True).count(setting) == int(required)
+                resume_config = resume_config.replace(setting, "")
+                for value in ("n", "m", "y "):
+                    wrong = config.replace(setting, "") + setting.replace("=y", "=" + value)
+                    (altered / "config").write_text(wrong)
+                    pack(dest, "Unexpected v4 settings", kernel=altered)
+            shift = "CONFIG_LOG_BUF_SHIFT=22\n" if phosh_wifi_endurance else "CONFIG_LOG_BUF_SHIFT=17\n"
+            assert config.count(shift) == 1
+            if phosh_wifi_endurance:
+                for wrong in ("", shift * 2, "CONFIG_LOG_BUF_SHIFT=17\n"):
+                    (altered / "config").write_text(config.replace(shift, wrong))
+                    pack(dest, "Unexpected v4 settings", kernel=altered)
+            for count, other in enumerate(wifi_trials):
+                if other != profile_name:
+                    alternate = "CONFIG_LOG_BUF_SHIFT=22\n" if other == "--phosh-wifi-endurance" else "CONFIG_LOG_BUF_SHIFT=17\n"
+                    (altered / "config").write_text(resume_config.replace(shift, alternate) + "".join(settings[:count]))
+                    pack(dest, "Embedded kernel config mismatch", kernel=altered, profile=other)
             shutil.copyfile(kernel / "config", altered / "config")
         symbols = (kernel / "System.map").read_text().splitlines()
         base = next(s.split()[0] for s in symbols if s.endswith(" _text"))
@@ -451,7 +462,8 @@ with tempfile.TemporaryDirectory() as tmp:
                                "SHIBA_PHOSH_IDLE_LOOP_TEST", "SHIBA_PHOSH_POWER_WAKE_TEST",
                                "SHIBA_PHOSH_IDLE_CYCLES_TEST", "SHIBA_PHOSH_THAW_PCIE_TEST",
                                "SHIBA_PHOSH_THAW_WIFI_TEST", "SHIBA_PHOSH_WIFI_RESUME_TEST",
-                               "SHIBA_PHOSH_WIFI_CYCLES_TEST", "SHIBA_RAM_WLAN_RESTART",
+                               "SHIBA_PHOSH_WIFI_CYCLES_TEST", "SHIBA_PHOSH_WIFI_ENDURANCE_TEST",
+                               "SHIBA_RAM_WLAN_RESTART",
                                "FREEZER", "CGROUP_FREEZER", "SUSPEND", "PM_SLEEP",
                                "PM_GENERIC_DOMAINS_SLEEP", "FW_CACHE", "VT_CONSOLE_SLEEP",
                                "HOTPLUG_CPU", "PM_SLEEP_SMP", "HIBERNATION", "HIBERNATE_CALLBACKS",
@@ -489,6 +501,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         options.extend(("SHIBA_PHOSH_WIFI_RESUME_TEST", "SHIBA_WLAN_AWAKE_TEST"))
                     if phosh_wifi_cycles:
                         options.append("SHIBA_PHOSH_WIFI_CYCLES_TEST")
+                    if phosh_wifi_endurance:
+                        options.append("SHIBA_PHOSH_WIFI_ENDURANCE_TEST")
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -889,7 +903,10 @@ with tempfile.TemporaryDirectory() as tmp:
             (b"shiba.phosh_thaw_wifi=1", phosh_thaw_wifi),
             (b"shiba.phosh_wifi_resume=1", phosh_wifi_resume),
             (b"shiba.phosh_wifi_cycles=1", phosh_wifi_cycles),
+            (b"shiba.phosh_wifi_endurance=1", phosh_wifi_endurance),
         ) if required]
+        assert [x for x in command if x.startswith(b"log_buf_len=")] == (
+            [] if phosh_wifi_endurance else [b"log_buf_len=1M"])
         assert [x for x in command if x.partition(b"=")[0] == b"pm_async"] == (
             [b"pm_async=off"] if phosh_devpm else [])
         if profile_name == "--wlan-keys":

@@ -101,7 +101,10 @@ REJOIN_STOP = ("rejoin-stop", "rejoin-stop-ready", "rejoin-stop-pending",
 REJOIN = ("rejoin-early", "rejoin-wait") + REJOIN_STOP
 INDIVIDUAL = ("phosh-rejoin", "phosh-power-rejoin")
 PHOSH_BATCH = ("phosh-cycle", "phosh-power-cycle")
-STANDBY = ("phosh-standby", "phosh-power-standby")
+STANDBY_SHORT = ("phosh-standby", "phosh-power-standby")
+ENDURANCE = "phosh-endurance"
+ENDURANCE_CYCLES = 30
+STANDBY = STANDBY_SHORT + (ENDURANCE,)
 RESULT = ("standby-result",)
 PHOSH = PHOSH_BATCH + INDIVIDUAL + STANDBY
 ACTIONS = REJOIN + PHOSH + RESULT + ("launch", "online", "status", "traffic", "reconnect", "cycle", "baseline",
@@ -276,6 +279,19 @@ CYCLES_BOOT = r"""
 test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)')" = shiba.phosh_wifi_cycles=1
 """
 
+ENDURANCE_BOOT = r"""
+test "$(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)')" = shiba.phosh_wifi_endurance=1
+# The bootloader appends its own buffer request. Verify the allocation
+# reported by printk and require that the early boot record survives.
+set -o pipefail
+dmesg | awk '
+    /printk: log buffer data \+ meta data:/ {
+        if (++seen != 1 ||
+            $0 !~ /^(\[[ ]*[0-9]+\.[0-9]+\] )?printk: log buffer data \+ meta data: 4194304 \+ [0-9]+ = [0-9]+ bytes$/) exit 1
+    }
+    END { if (seen != 1) exit 1 }'
+"""
+
 ACTIVATE = r"""@BINDING@
 test -d "$driver"
 test -d "$pci"
@@ -387,7 +403,7 @@ def activation(args, client, *, thaw=False):
     return activation_script(args.regdb, client, thaw=thaw), activation_frames(args)
 
 
-def awake_radio(action, args, client, *, resume=False):
+def awake_radio(action, args, client, *, resume=False, endurance=False):
     name = Path(__file__).resolve().with_name("shiba-wlan-awake.py")
     operation = runpy.run_path(str(name))["operation"]
     start = action == "awake-start"
@@ -397,7 +413,7 @@ def awake_radio(action, args, client, *, resume=False):
         # Both locks are held. Consume proof of the last watchdog and
         # storage checks before staging any private files for the restart.
         guard += resume_start(3)
-    script = operation(action.removeprefix("awake-"), args.round, guard, stage)
+    script = operation(action.removeprefix("awake-"), args.round, guard, stage, endurance=endurance)
     return script, activation_frames(args) if start else b""
 
 
@@ -560,13 +576,14 @@ def standby_launch(interpreter, base, action):
     # The service needs no live SSH session after the initial handoff.
     # Read the private tail through a FIFO. Only public scripts, a ready
     # marker and aggregate timings survive in the root-only directory.
+    limit = 7200 if action == ENDURANCE else 1800
     return rf"""
 mkfifo -m600 "$dir/input"
 trap 'rm -f -- "$dir/input"' EXIT
 trap 'exit 1' HUP INT TERM
 systemd-run --unit=shiba-standby --quiet --collect --service-type=exec \
     --setenv=PATH=/run/current-system/sw/bin \
-    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec=1800s \
+    --property=UMask=0077 --property=LimitCORE=0 --property=RuntimeMaxSec={limit}s \
     --property=StandardOutput=null --property=StandardError=null \
     {interpreter} -IB "$dir/worker" {base} {action} </dev/null
 timeout 35 bash -c 'cat >"$1"' shiba-input "$dir/input"
@@ -582,8 +599,9 @@ exit 1
 """
 
 
-def standby_result(client, guard, endpoint, invoke):
-    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + r"""
+def standby_result(client, guard, endpoint, invoke, *, endurance=False):
+    cycles = ENDURANCE_CYCLES if endurance else 3
+    script = guard + PHOSH_LOG.replace("@BATCH@", "1") + f"cycles={cycles}\n" + r"""
 dir=/run/shiba-standby
 test "$(stat -fc %T /run)" = tmpfs
 test "$(stat -c %u:%a "$dir")" = 0:700
@@ -591,18 +609,19 @@ test ! -e "$dir/input"
 test "$(systemctl show --value -p ActiveState shiba-standby.service)" = inactive
 test "$(cat /sys/power/pm_freeze_timeout)" = 20000
 test ! -e /run/shiba-station/awake-attempt
-check_freezes 3
+check_freezes "$cycles"
 for file in ready result; do
     test -f "$dir/$file" && test ! -L "$dir/$file" || exit 1
-    # Six-byte mode line, then three rows of up to 52 bytes each.
+    # Six-byte mode line, then one row of up to 52 bytes per wake.
     size=$(stat -c %s "$dir/$file")
-    if test "$file" = ready; then test "$size" -eq 6; else test "$size" -le 156; fi
+    if test "$file" = ready; then test "$size" -eq 6; else test "$size" -le "$((52 * cycles))"; fi
     cat "$dir/$file"
 done
 """
     raw = invoke(endpoint + [script + f"exec {client} status\n"], b"")
-    mode, *rows, status = raw.split(b"\n", 4)
-    if mode not in (b"power", b"timer") or len(rows) != 3 or not status.startswith(b"{"):
+    mode, *rows, status = raw.split(b"\n", cycles + 1)
+    modes = (b"timer",) if endurance else (b"power", b"timer")
+    if mode not in modes or len(rows) != cycles or not status.startswith(b"{"):
         raise ValueError
     report = checked_report(status, "standby-result")
     fields = ("verify_ms", "reload_ms", "guard_ms", "radio_ms", "associate_ms", "ipv4_ms",
@@ -631,6 +650,8 @@ def freezer_cycle(client, guard, endpoint, invoke, args, data, *, action="freeze
     phosh = action in PHOSH
     single = action in INDIVIDUAL
     detached = action in STANDBY
+    endurance = action == ENDURANCE
+    cycles = ENDURANCE_CYCLES if endurance else 3
     if action in PHOSH_BATCH + STANDBY and args.round is not None:
         raise ValueError
     number = 1 if action in PHOSH_BATCH + STANDBY else args.round
@@ -665,12 +686,12 @@ check_freezes {number - 1}
     awake = runpy.run_path(str(folder / "shiba-wlan-awake.py"))
     stage = activation_stage(args.regdb, client)
     files = {"worker": (folder / "shiba-station-cycle.py").read_bytes()}
-    for n in range(1, 4) if detached else (number,):
+    for n in range(1, cycles + 1) if detached else (number,):
         restart = HELD_RADIO_GUARD + (resume_start(n if single or detached else 3) if phosh else "")
         files[f"stop{n}" if detached else "stop"] = awake["operation"](
-            "stop", n, HELD_RADIO_GUARD, "", held=True).encode()
+            "stop", n, HELD_RADIO_GUARD, "", held=True, endurance=endurance).encode()
         files[f"start{n+1}" if detached else "start"] = awake["operation"](
-            "start", n + 1, restart, stage, held=True).encode()
+            "start", n + 1, restart, stage, held=True, endurance=endurance).encode()
     if phosh:
         files["freezer"] = (folder / "shiba-phosh-freezer.sh").read_bytes()
     if detached:
@@ -694,10 +715,16 @@ trap 'exit 1' HUP INT TERM
 dd iflag=fullblock bs={len(content)} count=1 status=none > "$dir/{name}"
 test "$(sha256sum "$dir/{name}" | cut -d' ' -f1)" = {hashlib.sha256(content).hexdigest()}
 """
+    if detached:
+        # SSH receives only the staging commands. The 60 radio scripts
+        # for an endurance run travel on stdin with the rest of the files.
+        script += standby_launch(interpreter, base, action)
+        if len(script.encode()) >= 128 * 1024:
+            raise ValueError
     payload.extend(activation_frames(args))
     payload.extend(data())
     if detached:
-        raw = invoke(endpoint + [script + standby_launch(interpreter, base, action)], payload)
+        raw = invoke(endpoint + [script], payload)
         power = action == "phosh-power-standby"
         if raw != (b"power\n" if power else b"timer\n"):
             raise ValueError
@@ -808,14 +835,30 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     thaw = b"CONFIG_SHIBA_PHOSH_THAW_WIFI_TEST=y" in config.splitlines()
     resume = b"CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=y" in config.splitlines()
     individual = b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y" in config.splitlines()
+    setting = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST="
+    options = [line for line in config.splitlines() if line.startswith(setting)]
+    endurance = options == [setting + b"y"]
+    if options and (not endurance or not individual or
+                    b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
+        raise ValueError
+    if endurance:
+        shifts = [line for line in config.splitlines() if line.startswith(b"CONFIG_LOG_BUF_SHIFT=")]
+        if shifts != [b"CONFIG_LOG_BUF_SHIFT=22"]:
+            raise ValueError
+    if not endurance and (action == ENDURANCE or (action in AWAKE and args.round == ENDURANCE_CYCLES + 1)):
+        raise ValueError
     if (individual and not resume) or (action in RESULT and (not individual or args.round is not None)):
         raise ValueError
     if action in PHOSH + RESULT and (not resume or b"CONFIG_SHIBA_PHOSH_POWER_WAKE_TEST=y" not in config.splitlines()):
         raise ValueError
     if resume:
-        cycle_modes = INDIVIDUAL + STANDBY + RESULT if individual else PHOSH_BATCH
+        cycle_modes = PHOSH_BATCH
         rounds = (1, 2)
-        if individual:
+        if endurance:
+            cycle_modes = (ENDURANCE,) + RESULT
+            rounds = (1,) if action == "awake-start" else (1, ENDURANCE_CYCLES + 1)
+        elif individual:
+            cycle_modes = INDIVIDUAL + STANDBY_SHORT + RESULT
             rounds = (1,) if action == "awake-start" else (1, 2, 3, 4)
         required = {b"CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=y", b"CONFIG_SHIBA_PHOSH_FREEZER_TEST=y",
                     b"CONFIG_PM_SLEEP=y", b"CONFIG_FW_CACHE=y", b"CONFIG_SHIBA_WLAN_MSI=y"}
@@ -862,6 +905,11 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         else:
             guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)' >/dev/null; then exit 1; fi
 """
+        if endurance:
+            guard += ENDURANCE_BOOT
+        else:
+            guard += r"""if tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)' >/dev/null; then exit 1; fi
+"""
     if action in START:
         if awake:
             guard += 'test ! -e /run/shiba-station/awake-attempt\n'
@@ -897,7 +945,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if b"shiba-ufs: frozen scsi=%llu mgmt=%llu tm=%llu uic=%llu" not in image:
             raise ValueError
         if action in RESULT:
-            return standby_result(client, guard, endpoint, invoke)
+            return standby_result(client, guard, endpoint, invoke, endurance=endurance)
         return freezer_cycle(client, guard, endpoint, invoke, args, data, action=action)
     if freezer:
         if (image.count(b"shiba-ufs: retained") != 1 or
@@ -935,7 +983,7 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
         if any(status.values()):
             raise ValueError
         if action in AWAKE:
-            script, payload = awake_radio(action, args, client, resume=resume)
+            script, payload = awake_radio(action, args, client, resume=resume, endurance=endurance)
         else:
             if action in ("activate", "thaw-start"):
                 script, payload = activation(args, client, thaw=thaw)
@@ -1000,7 +1048,7 @@ def paired_paths(args, directory):
         return
     # A clean USB trial has no recorder to distinguish it from a paired
     # kernel. Require the operator to select the tested image explicitly.
-    if args.operation in REJOIN_UNTRACED + PHOSH + RESULT:
+    if args.operation in REJOIN_UNTRACED + PHOSH + RESULT or getattr(args, "round", None) == ENDURANCE_CYCLES + 1:
         raise ValueError
     private(directory.parent, 0o700, True)
     private(directory, 0o700, True)
@@ -1025,7 +1073,7 @@ def main():
         description="Uses wlan-client-1 by default. Override all paths together. "
                     "Activation and persistent provisioning require --country US.")
     remote.add_argument("operation", choices=ACTIONS + RADIO + PERSIST)
-    remote.add_argument("--round", type=int, choices=range(1, 9),
+    remote.add_argument("--round", type=int, choices=(*range(1, 9), ENDURANCE_CYCLES + 1),
                         help="radio lifetime for awake-start, awake-stop, freezer-cycle or a single Phosh rejoin")
     remote.add_argument("--kernel", type=Path, help="tested kernel output")
     remote.add_argument("--tools", type=Path, help="shiba-station Nix output")
@@ -1040,6 +1088,8 @@ def main():
             parser.error("Use --round for awake-start, awake-stop, freezer-cycle or a single Phosh rejoin.")
         if args.operation == "freezer-cycle" and args.round == 8:
             parser.error("No restart remains after round 8.")
+        if args.round == ENDURANCE_CYCLES + 1 and args.operation != "awake-stop":
+            parser.error("The last endurance round is only for awake-stop.")
         try:
             paired_paths(args, Path.home() / ".local/share/pixel8-shiba-usb/wlan-client-1")
             result = relay(args)

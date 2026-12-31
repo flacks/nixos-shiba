@@ -99,7 +99,10 @@ WATCHDOG = Path("/sys/class/watchdog/watchdog0")
 THAWED = Path("/run/shiba-phosh-thawed")
 PHOSH = {"phosh-cycle": "--wifi-resume", "phosh-power-cycle": "--wifi-resume-power"}
 REJOIN = {"phosh-rejoin": "--wifi-cycles", "phosh-power-rejoin": "--wifi-cycles-power"}
-STANDBY = ("phosh-standby", "phosh-power-standby")
+ENDURANCE = "phosh-endurance"
+ENDURANCE_ROUNDS = 30
+NUMBERED = {**REJOIN, ENDURANCE: "--wifi-endurance"}
+STANDBY = ("phosh-standby", "phosh-power-standby", ENDURANCE)
 FEED_WINDOW_MS = 36000
 EARLY_START_SECONDS = 42
 
@@ -228,8 +231,8 @@ def phosh_freeze(station, script, mode, number, detached):
     # The detached worker can keep watching for the reload after thaw.
     # Pass neither the private input nor the station locks to its shell.
     idle(station, number)
-    timed = mode in REJOIN
-    options = [REJOIN[mode], str(number)] if timed else [PHOSH[mode]]
+    timed = mode in NUMBERED
+    options = [NUMBERED[mode], str(number)] if timed else [PHOSH[mode]]
     if detached:
         require(timed)
         options.append("--observe-reload")
@@ -250,13 +253,16 @@ def phosh_freeze(station, script, mode, number, detached):
     return [], None
 
 
-def preflight(station, number, phosh):
-    require(1 <= number <= 7 and (PORT / "freezer_test").is_file())
+def preflight(station, number, phosh, *, detached=False):
+    require(1 <= number <= (ENDURANCE_ROUNDS if phosh == ENDURANCE else 7))
+    require((PORT / "freezer_test").is_file())
     require(not (POWER / "state").read_text().strip())
     attempt = station["RUN"] / "awake-attempt"
     require(not attempt.exists() and not attempt.is_symlink())
     if phosh is not None:
-        if phosh in REJOIN:
+        if phosh == ENDURANCE:
+            require(detached)
+        elif phosh in REJOIN:
             require(number <= 3 and (number == 1 or phosh == "phosh-rejoin"))
         else:
             require(phosh in PHOSH and number == 1)
@@ -290,7 +296,7 @@ def station_state(station, number, phosh):
     log = station["run"]("dmesg")
     require(log.count(b"shiba wlan: activation complete") == number)
     require(log.count(b"task freezer cycle=") == (0 if phosh else number - 1))
-    if phosh in REJOIN:
+    if phosh in NUMBERED:
         rejoin_history(log, number)
     elif phosh is not None:
         require(not any(marker in log for marker in (
@@ -461,19 +467,19 @@ def detached_inputs(boot, station, wifi, fifo):
         signal.signal(signal.SIGALRM, previous)
 
 
-def check_network(station, number):
+def check_network(station, number, phosh):
     def counters():
         stats = station["SYS"] / "statistics"
         return tuple(int((stats / field).read_text()) for field in
                      ("rx_errors", "tx_errors", "rx_dropped", "tx_dropped"))
 
-    current = station_state(station, number, "phosh-rejoin")
+    current = station_state(station, number, phosh)
     before = counters()
     station["run"]("resolvectl", "query", "--interface=wlan0", "github.com", timeout=15)
     station["run"]("curl", "--interface", "wlan0", "--connect-timeout", "8", "--max-time", "15",
                    "-fsSI", "https://github.com", timeout=18)
     require(before == counters())
-    require(current == station_state(station, number, "phosh-rejoin"))
+    require(current == station_state(station, number, phosh))
     return current
 
 
@@ -486,13 +492,15 @@ def standby(boot, station, wifi, mode, locks, folder):
     ready, result = folder / "ready", folder / "result"
     for path in (ready, result):
         require(not path.exists() and not path.is_symlink())
+    count = ENDURANCE_ROUNDS if mode == ENDURANCE else 3
+    timer = ENDURANCE if mode == ENDURANCE else "phosh-rejoin"
     freezer, keys = public_script(folder / "freezer"), public_script(folder / "keys")
     rounds = [dict(freezer=freezer, keys=keys,
                    stop=public_script(folder / f"stop{i}").decode(),
-                   start=public_script(folder / f"start{i+1}").decode()) for i in range(1, 4)]
+                   start=public_script(folder / f"start{i+1}").decode()) for i in range(1, count + 1)]
     data = detached_inputs(boot, station, wifi, folder / "input")
-    first = "phosh-power-rejoin" if mode == "phosh-power-standby" else "phosh-rejoin"
-    preflight(station, 1, first)
+    first = "phosh-power-rejoin" if mode == "phosh-power-standby" else timer
+    preflight(station, 1, first, detached=True)
     current = station_state(station, 1, first)
     if first == "phosh-power-rejoin":
         with side_key(keys, power=False):
@@ -506,15 +514,15 @@ def standby(boot, station, wifi, mode, locks, folder):
     for number, scripts in enumerate(rounds, 1):
         # The start cue may land just before PID 1 refreshes the watchdog.
         for _ in range(8):
-            remaining = int((WATCHDOG / "timeleft").read_text())
+            remaining = timeleft()
             if remaining >= 35:
                 break
-            require(remaining >= 30 and (WATCHDOG / "state").read_text().strip() == "active")
+            require(remaining >= 30)
             time.sleep(1)
-        phosh = first if number == 1 else "phosh-rejoin"
-        preflight(station, number, phosh)
+        phosh = first if number == 1 else timer
+        preflight(station, number, phosh, detached=True)
         reports.append(run_round(station, locks, number, phosh, scripts, data, expected=current))
-        current = check_network(station, number + 1)
+        current = check_network(station, number + 1, phosh)
         require(current[0] not in indices and current[1] not in services)
         indices.add(current[0])
         services.add(current[1])

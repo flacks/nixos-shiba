@@ -86,7 +86,7 @@ class Activation(unittest.TestCase):
         fake = Mock(spec=Path)
         fake.__str__ = Mock(return_value=str(regdb))
         fake.__truediv__ = Mock(return_value=self.db)
-        self.args = SimpleNamespace(country="US", firmware=self.src, regdb=fake)
+        self.args = SimpleNamespace(country="US", firmware=self.src, regdb=fake, round=None)
         self.write("config", b"CONFIG_PACKET=y\nCONFIG_SHIBA_BCM4398=y\nCONFIG_SHIBA_WLAN_CLIENT=y\n"
                              b"CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y\n"
                              b"CONFIG_CFG80211_USE_KERNEL_REGDB_KEYS=y\n")
@@ -138,8 +138,10 @@ class Activation(unittest.TestCase):
             self.activate("thaw-start")
         self.write("Image", notes + b"phosh Wi-Fi client accepted after thaw\n")
         for action in ("activate", "provision", "deactivate", "cycle", "awake-start"):
+            self.args.round = 1 if action == "awake-start" else None
             with self.assertRaises(ValueError):
                 self.activate(action)
+        self.args.round = None
         self.assertTrue(self.activate("thaw-start")["activated"])
         self.assertIn("rmdir /run/shiba-phosh-thawed", self.remote.call_args.args[0][-1])
         self.write("config", config + b"CONFIG_SUSPEND=y\n")

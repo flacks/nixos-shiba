@@ -1886,7 +1886,9 @@ before every PCIe restart. With the report, replay checks the launch
 margin and the first observation of a higher counter against the
 serial trace for each wake. The trace must contain a PID 1 feed
 before that observation. The comparison allows 50 ms for scheduling
-and the 10 ms resolution of the phone's uptime readings.
+and the 10 ms resolution of the phone's uptime readings. When another
+cycle follows, replay also checks that the reported time to IPv4 fits
+between the post-thaw sample and the next pre-freeze sample.
 
 #### Watching the watchdog during Wi-Fi startup
 
@@ -1960,6 +1962,109 @@ restored on each wake, zero storage commands while frozen and four
 complete radio shutdowns. Phosh stayed locked and wvkbd kept running.
 This test still requires initial USB setup and leaves suspend disabled
 on the installed system.
+
+### Running thirty consecutive timer wakes
+
+Use the [station restart setup](#restarting-a-connected-station-around-phosh-idle)
+and the [detached procedure](#running-three-wi-fi-sleep-cycles-without-ssh)
+with the separate endurance image. This test keeps USB and storage
+powered. Use a continuous private UART capture, keep both leads attached
+and leave the buttons alone. Allow at least half an hour. Leave the
+installed boot image and station profile in place.
+
+```bash
+kernel=$(nix build --impure --no-link --print-out-paths --expr "$profile.stablePhoshWifiEnduranceKernel")
+python3 -IB tests/handheld-image.py --phosh-wifi-endurance "$kernel" "$rd/initrd" \
+  "$audit" "$SHIBA_LAYOUT" "$SHIBA_PUBLIC_KEY"
+python3 -B tools/shiba-handheld.py --phosh-wifi-endurance --defer-wifi \
+  --kernel "$kernel" --ramdisk "$rd/initrd" --v4-audit "$audit" \
+  --layout "$SHIBA_LAYOUT" --public-key "$SHIBA_PUBLIC_KEY" \
+  --output "$private/phosh-wifi-endurance.img"
+```
+
+Boot this image temporarily over USB. Verify the running kernel,
+masked boot service, USB link and locked Phosh session before starting.
+The Pixel bootloader appends `log_buf_len=1024K`. On the initial test
+boot this overrode the image's 4 MiB request. The relay stopped before
+activating Wi-Fi. The endurance kernel now sets `CONFIG_LOG_BUF_SHIFT=22`
+to retain the whole sequence. Both the relay and serial replay check
+that Linux actually allocated 4 MiB of log data.
+
+The kernel accepts `freeze-1` through `freeze-30` in order. It checks
+the matching radio stop before freezing and after thaw. A failed
+freeze requires a fresh boot before retrying.
+
+```bash
+start_radio 1
+check_radio
+resume_station phosh-endurance --country US \
+  --firmware "$private/firmware" --regdb "$regdb"
+```
+
+Expect `armed` to be true and `power` to be false. Disconnect SSH.
+The worker starts eight seconds later. Each cycle includes a seven-second
+timer wake, a storage check, Wi-Fi rejoin, DNS and HTTPS. The next
+cycle requires a new interface and station service, a fresh watchdog
+feed and successful checks. The service has a two-hour runtime limit.
+
+Watch serial for 30 thaws and 31 activations including the initial
+one. Wait for the final network checks and the service to exit before
+reading the result. On any failure save the private log and return
+to the installed system. Use a fresh boot for another attempt.
+
+```bash
+resume_station standby-result >"$capture.standby.json"
+check_radio
+resume_station reconnect
+check_radio
+stop_radio 31
+python3 -IB tests/phosh-freezer.py --wifi-endurance \
+  --standby-report "$capture.standby.json" "$capture"
+```
+
+Check the locked desktop, USB link and storage again, then reboot
+normally. Replay the complete capture with the same report and verify
+that the installed kernel and its station service came back.
+
+#### Thirty wakes on a single USB boot
+
+The Pixel completed all 30 timer wakes with SSH disconnected. Every
+wake brought up a new Wi-Fi interface and station service, joined the
+network, obtained IPv4 and passed DNS and HTTPS checks. Phosh stayed
+locked with the same shell and wvkbd processes.
+
+The table gives seconds across the 30 wakes. The timer interval
+measures the kernel wait. The other intervals start when the freezer
+write returns, after the kernel's six-second storage check. The worker
+polls network readiness once per second.
+
+| Interval | Minimum | Median | 95th percentile | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| Timer wait | 7.02 | 7.13 | 7.26 | 7.26 |
+| Watchdog feed observed | 1.45 | 1.48 | 1.51 | 1.52 |
+| IPv4 ready | 16.28 | 16.58 | 16.80 | 17.43 |
+
+Every radio start after thaw had 59 seconds left on the watchdog.
+All 30 cycles restored the 13 masked interrupts. UFS issued no
+commands while frozen, and direct storage readback passed. Serial
+replay verified 31 radio shutdowns with balanced DMA mappings and
+the MSI receiver restored each time.
+
+| iperf3 check | Pixel sending (Mbit/s) | Pixel receiving (Mbit/s) |
+| --- | ---: | ---: |
+| Before the first freeze | 407.7 | 421.9 |
+| After wake 30 | 404.7 | 431.1 |
+| After forced reconnect | 417.9 | 431.8 |
+
+The forced reconnect added one transmit drop. The transfers added
+no errors or drops. A normal restart restored the installed kernel
+on B, automatic unlock, Phosh and the Wi-Fi service. Replaying the
+complete capture through reboot reproduced the same results. All 36
+boot ranges matched the readings taken before the trial.
+
+USB and storage stayed powered throughout the run. This test skips
+driver noirq callbacks and does not measure battery drain. System
+suspend remains disabled on B.
 
 ## Selecting a session after testing
 

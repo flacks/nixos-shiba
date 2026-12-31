@@ -315,7 +315,7 @@ def prior_wakes(number, power, mode):
 def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noirq=False,
          irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
-         observe_reload=False, remaining=50, after=50):
+         observe_reload=False, remaining=50, after=50, endurance=False):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -461,10 +461,27 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_cycles=0" if mode == "wrong-round-tag" else " shiba.phosh_wifi_cycles=1"
     if mode == "duplicate-round-tag":
         cmd += " shiba.phosh_wifi_cycles=1"
+    if endurance and mode != "missing-endurance-config" or mode == "unexpected-endurance-config":
+        config.append("SHIBA_PHOSH_WIFI_ENDURANCE_TEST")
+    if mode == "duplicate-endurance-config":
+        config.append("SHIBA_PHOSH_WIFI_ENDURANCE_TEST")
+    if endurance and mode != "missing-endurance-tag" or mode == "unexpected-endurance-tag":
+        cmd += " shiba.phosh_wifi_endurance=0" if mode == "wrong-endurance-tag" else " shiba.phosh_wifi_endurance=1"
+    if mode == "duplicate-endurance-tag":
+        cmd += " shiba.phosh_wifi_endurance=1"
+    if endurance:
+        # The bootloader adds its own setting. A command-line request for
+        # 4M cannot substitute for the required compiled-in log capacity.
+        cmd += " log_buf_len=4M" if mode == "missing-log-size" else " log_buf_len=1024K"
     files = {LIMIT: "20000\n", ENDPOINT: "", "ops": "", "proc/cmdline": cmd + "\n",
              "proc/config.gz": "".join(f"CONFIG_{name}=y\n" for name in config),
              "sys/power/state": "", "sys/bus/platform/devices/13200000.ufs/shiba_storage_ready": "closed"}
     port = Path(ENDPOINT).parent
+    if endurance and mode != "missing-log-size":
+        shift = {"small-log": 20, "large-log": 23}.get(mode, 22)
+        files["proc/config.gz"] += f"CONFIG_LOG_BUF_SHIFT={shift}\n"
+        if mode == "duplicate-log-size":
+            files["proc/config.gz"] += "CONFIG_LOG_BUF_SHIFT=22\n"
     if mode == "wrong-wifi-config":
         files["proc/config.gz"] = files["proc/config.gz"].replace("THAW_WIFI_TEST=y", "THAW_WIFI_TEST=m")
     files[port / "driver_override"] = "(null)\n"
@@ -482,6 +499,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files[port / "ram_idle"] = "1\n"
         if mode == "wrong-round-config":
             files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_CYCLES_TEST=y", "WIFI_CYCLES_TEST=m")
+        if mode == "wrong-endurance-config":
+            files["proc/config.gz"] = files["proc/config.gz"].replace("WIFI_ENDURANCE_TEST=y", "WIFI_ENDURANCE_TEST=m")
         if mode == "stale-attempt":
             files["run/shiba-station/awake-attempt"] = "started\n"
         if mode == "stale-ifindex":
@@ -569,6 +588,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             else ["--scsi"] if scsi else [])
     if wifi_cycle:
         args = ["--wifi-cycles-power" if wifi_resume_power else "--wifi-cycles", str(wifi_cycle)]
+        if endurance:
+            args[0] = "--wifi-endurance-power" if mode == "endurance-power" else "--wifi-endurance"
         if mode == "missing-number":
             args.pop()
         if mode == "extra-number":
@@ -801,6 +822,27 @@ for remaining in (0, 61, -1, "042", "42 ", "42+1", ""):
     with tempfile.TemporaryDirectory() as tmp:
         test("first-invalid-left", Path(tmp), wifi_cycle=1, observe_reload=True, remaining=remaining)
 
+for number in (1, 3, 4, 9, 10, 19, 20, 29, 30):
+    with tempfile.TemporaryDirectory() as tmp:
+        test("success", Path(tmp), wifi_cycle=number, endurance=True, observe_reload=True)
+for mode in ("missing-endurance-config", "wrong-endurance-config", "duplicate-endurance-config",
+             "missing-endurance-tag", "wrong-endurance-tag", "duplicate-endurance-tag",
+             "missing-log-size", "small-log", "large-log", "duplicate-log-size", "missing-round-config",
+             "missing-round-tag", "missing-number", "extra-number", "duplicate-observe",
+             "invalid-number-01", "invalid-number-0", "invalid-number-31", "invalid-number-2+1",
+             "endurance-power", "first-key", "first-extra-edge", "first-inactive-handoff"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, endurance=True, observe_reload=True)
+for mode in ("prior-power", "prior-second-key", "prior-missing", "prior-duplicate", "prior-no-restart",
+             "prior-out-of-order", "stale-idle", "stale-at-trigger", "final-power", "final-lock"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=30, endurance=True, observe_reload=True, prior_power=mode == "prior-power")
+with tempfile.TemporaryDirectory() as tmp:
+    test("missing-observe", Path(tmp), wifi_cycle=1, endurance=True)
+for mode in ("unexpected-endurance-tag", "unexpected-endurance-config"):
+    with tempfile.TemporaryDirectory() as tmp:
+        test(mode, Path(tmp), wifi_cycle=1, observe_reload=True)
+
 for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                        ("devpm", prepare_only + devpm_only + pre_late),
                        ("late", prepare_only + devpm_only + late_only + pre_noirq),
@@ -817,4 +859,4 @@ for profile, cases in (("scsi", legacy), ("prepare", prepare_only + older),
                  "lost-after", *cases):
         with tempfile.TemporaryDirectory() as tmp:
             test(mode, Path(tmp), **{profile: True})
-print("Phosh runner verified sixteen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")
+print("Phosh runner verified seventeen profiles, Power and timer wake order, PCIe cleanup and private Wi-Fi handoff.")

@@ -116,10 +116,10 @@ class Awake(unittest.TestCase):
         self.payload = wifi["activation"](self.base.args, client)[1]
 
     def run_script(self, action, number=1, *, fault="", fail=False, locks=(), maps=MAPS, drain=DRAIN,
-                   resume=False):
+                   resume=False, endurance=False):
         guard = wifi["HELD_RADIO_GUARD" if locks else "RADIO_GUARD"]
         stage = wifi["activation_stage"](regdb, client) if action == "start" else ""
-        command = awake["operation"](action, number, guard, stage, held=bool(locks))
+        command = awake["operation"](action, number, guard, stage, held=bool(locks), endurance=endurance)
         if resume:
             self.base.args.round = number
             command, frames = wifi["awake_radio"]("awake-" + action, self.base.args, client, resume=True)
@@ -252,6 +252,17 @@ class Awake(unittest.TestCase):
         self.assertEqual(self.ops.read_text().split(),
                          ["bind", "start", "US", "release", "stop"] +
                          ["restart", "US", "release", "stop"] * 7)
+
+    def test_endurance(self):
+        for n in range(1, 32):
+            self.run_script("start", n, endurance=True)
+            self.run_script("stop", n, endurance=True)
+        self.assertEqual(self.ops.read_text().split(),
+                         ["bind", "start", "US", "release", "stop"] +
+                         ["restart", "US", "release", "stop"] * 30)
+        for n, endurance in ((9, False), (31, False), (31, 1), (32, True)):
+            with self.assertRaises(ValueError):
+                awake["operation"]("stop", n, "", "", endurance=endurance)
 
     @contextmanager
     def worker_locks(self):

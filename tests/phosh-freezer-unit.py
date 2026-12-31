@@ -117,9 +117,9 @@ POWER = power_run(False, 3500000, delay=4, post=134.75)
 TIMEOUT = power_run(True, 7200000)
 
 
-def idle_runs(*power_cycles):
+def idle_runs(*power_cycles, rounds=3):
     cycles = [BANNER, TIMEOUT[1] + " " + CYCLES_FLAG, TIMEOUT[2]]
-    for index in range(3):
+    for index in range(rounds):
         if index + 1 in power_cycles:
             run = power_run(False, 3500000, delay=4, post=134.75, index=index)
         else:
@@ -168,7 +168,7 @@ PME = "shiba-wlan-pcie: station endpoint PME acknowledged cycle="
 
 
 def radio(n):
-    maps = (3456, 8192, 11111, 12000)[n - 1]
+    maps = (3456, 8192, 11111, 12000)[n - 1] if n <= 4 else 12000 + n
     packets = [line.replace("3456", str(maps)) for line in PACKETS]
     return START + packets + [
         "shiba wlan: radio released", PCIE[-2],
@@ -308,7 +308,8 @@ for n in range(3):
         overlap[at + 1:at + 1] = [sample(150.25 + offset, 0.25), sample(150.5 + offset, 0.5)]
 early = dict(verify_ms=1500, reload_ms=0, guard_ms=250, radio_ms=3000, associate_ms=6200,
              ipv4_ms=5250, feed_ms=15500, headroom_s=43)
-waited = dict(early, reload_ms=11000, feed_ms=12500, headroom_s=59)
+waited = dict(early, reload_ms=11000, feed_ms=12500, headroom_s=59, radio_ms=600,
+              associate_ms=900, ipv4_ms=500)
 standby = dict(active=True, associated=True, ipv4=True, power=True, cycles=[early, waited, waited])
 assert report(capture(overlap), wifi_cycles_power=True, standby=standby) == wifi_cycles_power_good
 reject(overlap, wifi_cycles_power=True)
@@ -323,6 +324,43 @@ for missing in (sample(136.5, 16.5), sample(150.25, 0.25), ping(44, 150)):
     reject([s for s in overlap if s != missing], wifi_cycles_power=True, standby=standby)
 reject([sample(136.5, 18.5) if s == sample(136.5, 16.5) else s for s in overlap],
        wifi_cycles_power=True, standby=dict(standby, cycles=[dict(early, headroom_s=41), waited, waited]))
+
+# Every wake must have its own post-thaw samples, radio lifetime and
+# matching timing row, including the transition to double-digit numbers.
+endurance = idle_runs(rounds=30)
+endurance[1] += " " + RESUME_FLAG + " " + WIFI_CYCLES_FLAG + " shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
+endurance[3:3] = radio(1)
+allocation = "printk: log buffer data + meta data: 4194304 + 14680064 = 18874368 bytes"
+endurance.insert(2, allocation)
+for n in range(30):
+    at = endurance.index(ping(44 + n, 150 + n * 30)) + 1
+    endurance[at:at] = [sample(150.25 + n * 30, 0.25), sample(150.5 + n * 30, 0.5)] + RESTART + radio(n + 2)
+long_report = dict(standby, power=False, cycles=[waited] * 30)
+long_good = report(capture(endurance), wifi_endurance=True, standby=long_report)
+assert [c["cycle"] for c in long_good["cycles"]] == list(range(1, 31))
+assert all(c["dpm_power_fallback"] for c in long_good["cycles"])
+assert long_good["wifi_resume"] == dict(cold_starts=1, restarts=30, activations=31, country_checks=31,
+                                        radio_releases=31, msi_restores=31, pme_acks=0,
+                                        dma_maps=four_radios["dma_maps"] + list(range(12005, 12032)))
+reject(endurance, wifi_cycles=True, standby=long_report)
+reject(endurance, wifi_endurance=True)
+for bad in (dict(power=True), dict(cycles=[waited] * 29), dict(cycles=[waited] * 31),
+            dict(cycles=[waited] * 29 + [early])):
+    reject(endurance, wifi_endurance=True, standby=dict(long_report, **bad))
+# The next freeze begins 15.25 seconds after the post-thaw sample.
+# Even a valid start and feed cannot put the rejoin past that boundary.
+for phase in ("radio_ms", "associate_ms", "ipv4_ms"):
+    late = dict(waited, **{phase: waited[phase] + 1000})
+    reject(endurance, wifi_endurance=True,
+           standby=dict(long_report, cycles=[waited] * 28 + [late, waited]))
+for old, new in ((allocation, ""), ("4194304", "1048576"), (allocation, allocation + "\n" + allocation),
+                 ("shiba.phosh_wifi_endurance=1", ""), ("idle cycle=10 ", "idle cycle=9 "),
+                 ("radio cycle=31 ", "radio cycle=30 "), ("idle cycle=30 ", "idle cycle=030 ")):
+    altered = [line.replace(old, new) for line in endurance]
+    assert altered != endurance
+    reject(altered, wifi_endurance=True, standby=long_report)
+reject(endurance[:-1], wifi_endurance=True, standby=long_report)
+reject(endurance + RESTART + radio(32), wifi_endurance=True, standby=long_report)
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, wifi_resume=True)
 reject(WIFI_RESUME_POWER, wifi_resume_power=True, power_wake=True)
 reject(WIFI_CYCLES, wifi_cycles=True, wifi_resume=True)
@@ -650,7 +688,11 @@ with tempfile.TemporaryDirectory() as tmp:
     result_path = Path(tmp) / "standby.json"
     result_path.write_text(json.dumps(standby))
     observe = ["--wifi-cycles-power", "--standby-report", str(result_path)]
+    long_path = Path(tmp) / "long.json"
+    long_path.write_text(json.dumps(long_report))
     for raw, flags, expected in (
+            (capture(endurance), ["--wifi-endurance", "--standby-report", str(long_path)], long_good),
+            (capture(endurance), ["--wifi-endurance"], None),
             (capture(overlap), observe, wifi_cycles_power_good),
             (capture(WIFI_CYCLES_POWER), observe, None),
             (multi, [], good), (capture([PRIVATE] + TEST[:-1]), [], None),

@@ -326,6 +326,23 @@ rec {
       cmp resume.enabled cycles.enabled
     '';
   });
+  # A separate opt-in image leaves the short radio profile at three wakes.
+  stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-endurance";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > short.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wifi-endurance.patch}
+      # The bootloader appends log_buf_len=1024K after the image command
+      # line. Set the compiled minimum to retain all thirty wakes.
+      bash scripts/config --enable SHIBA_PHOSH_WIFI_ENDURANCE_TEST --set-val LOG_BUF_SHIFT 22
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y .config
+      grep -Fxq CONFIG_LOG_BUF_SHIFT=22 .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y \
+        | sed 's/^CONFIG_LOG_BUF_SHIFT=22$/CONFIG_LOG_BUF_SHIFT=17/' > endurance.enabled
+      cmp short.enabled endurance.enabled
+    '';
+  });
   phoshFreezerKernel = scsi: stableWlanKeysKernel.overrideAttrs (old: {
     pname = if scsi then "shiba-phosh-scsi" else "shiba-phosh-freezer";
     postPatch = old.postPatch + ''

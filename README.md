@@ -200,6 +200,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   [watchdog checks during Wi-Fi startup](docs/phosh.md#watching-the-watchdog-during-wi-fi-startup),
   all nine wakes on three more USB boots restored IPv4 within
   16.4 seconds of the kernel returning control to userspace.
+  A [30-wake timer test on one USB boot](docs/phosh.md#thirty-wakes-on-a-single-usb-boot)
+  restored Wi-Fi and passed DNS and HTTPS on every wake. Median time
+  to IPv4 was 16.58 seconds after the kernel returned to userspace.
   USB and storage stayed powered, and the tests skipped driver noirq
   callbacks. B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

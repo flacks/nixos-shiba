@@ -36,6 +36,7 @@ class Standby(unittest.TestCase):
             (self.folder / name).write_bytes(b"run freezer\n" if name == "freezer" else name.encode())
         self.stats = s.station["SYS"] / "statistics"
         self.power = False
+        self.rounds = 3
         self.readers = []
         self.worker = w = b.worker
         self.pending = False
@@ -79,7 +80,7 @@ class Standby(unittest.TestCase):
                     script.unlink()
         else:
             self.assertEqual(path, self.result)
-            self.assertEqual(self.station.history.count("https"), 3)
+            self.assertEqual(self.station.history.count("https"), self.rounds)
 
     def listener(self, args, **kwargs):
         power = bool(self.readers)
@@ -133,6 +134,8 @@ class Standby(unittest.TestCase):
         if args[5].startswith("stop"):
             b.number += 1
             b.phosh = "phosh-power-rejoin" if self.power and b.number == 1 else "phosh-rejoin"
+            if self.rounds == 30:
+                b.phosh = "phosh-endurance"
             self.assertEqual(args[5], f"stop{b.number}")
             self.assertEqual(len(self.readers), 2 if self.power else 0)
             if self.stats.exists():
@@ -160,6 +163,8 @@ class Standby(unittest.TestCase):
                   b"shiba wlan: activation complete\n" % (b.number, b.number))
         if self.station.fault == "history" and b.number == 2:
             b.log = b.log.replace(b"radio cycle=2", b"radio cycle=1")
+        if self.station.fault == "truncated" and b.number == 30:
+            b.log = b.log.split(b"\n", 1)[1]
 
     def command(self, *args, **kwargs):
         s = self.station
@@ -181,7 +186,7 @@ class Standby(unittest.TestCase):
             return b"private"
         result = self.base.command(*args, **kwargs)
         if args[0] == "systemd-run":
-            s.invocation = bytes([97 + self.base.number]) * 32
+            s.invocation = f"{self.base.number:032x}".encode()
             if s.fault == "reuse" and self.base.number == 2:
                 s.invocation = b"a" * 32
         return result
@@ -189,6 +194,8 @@ class Standby(unittest.TestCase):
     def exercise(self):
         s = self.station
         mode = "phosh-power-standby" if self.power else "phosh-standby"
+        if self.rounds == 30:
+            mode = "phosh-endurance"
         try:
             with patch.object(Path, "is_socket", lambda p: p == s.control and p.exists()):
                 self.worker["standby"](s.boot, s.station, s.wifi, mode, fixture["LOCKS"], self.folder)
@@ -200,9 +207,9 @@ class Standby(unittest.TestCase):
         self.assertEqual(self.ready.read_bytes(), b"power\n" if self.power else b"timer\n")
         suffix = "3500 42" if self.pending else "1000 59"
         self.assertEqual(self.result.read_bytes(), "".join(
-            f"100 900 20 400 1580 {10 * n} {suffix}\n" for n in range(1, 4)).encode())
+            f"100 900 20 400 1580 {10 * n} {suffix}\n" for n in range(1, self.rounds + 1)).encode())
         self.assertEqual(s.history, ["stop", "radio-stop", "phosh", "radio-start",
-                                    "launch", "resolve", "https"] * 3)
+                                    "launch", "resolve", "https"] * self.rounds)
         self.validate.assert_called_once()
         self.assertTrue(s.station["ready"]())
 
@@ -215,6 +222,35 @@ class Standby(unittest.TestCase):
 
     def test_timer(self):
         self.exercise()
+
+    def endurance(self):
+        self.rounds = 30
+        for i in range(4, 31):
+            for name in (f"stop{i}", f"start{i+1}"):
+                (self.folder / name).write_text(name)
+
+    def test_endurance(self):
+        self.endurance()
+        self.exercise()
+        self.assertEqual(self.base.number, 30)
+        self.assertEqual(self.readers, [])
+
+    def test_endurance_requires_complete_scripts_before_first_stop(self):
+        self.endurance()
+        (self.folder / "start31").unlink()
+        self.fail_at(None, 0)
+        self.assertFalse(self.ready.exists())
+        self.assertTrue(self.station.active)
+
+    def test_endurance_reject_truncated_last_history(self):
+        self.endurance()
+        self.fail_at("truncated", 30)
+        self.assertEqual(self.station.history.count("https"), 29)
+
+    def test_endurance_bounds(self):
+        for n in (0, 31):
+            with self.assertRaises(ValueError):
+                self.worker["preflight"](self.station.station, n, "phosh-endurance", detached=True)
 
     def test_watchdog_feed(self):
         self.station.fault = "feed"

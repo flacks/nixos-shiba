@@ -138,10 +138,15 @@ static u32 pmu = SHIBA_PHY_ISOLATED;
 static int pmu_error;
 static unsigned int checks, begins, users, threads, storage, thaws, notices;
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
-static const char requests[][10] = { "freeze-1\n", "freeze-2\n", "freeze-3\n" };
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST
+static_assert(SHIBA_PHOSH_IDLE_CYCLES == 30);
+#else
+static_assert(SHIBA_PHOSH_IDLE_CYCLES == 3);
+#endif
+static char requests[SHIBA_PHOSH_IDLE_CYCLES][sizeof("freeze-30\n")];
 static unsigned int step, markers;
 #define REQUEST requests[step]
-#define ANOTHER (step < 2)
+#define ANOTHER (step + 1 < SHIBA_PHOSH_IDLE_CYCLES)
 #else
 #define REQUEST "freeze\n"
 #define ANOTHER false
@@ -310,7 +315,10 @@ static void thaw_processes(void)
 #include "freezer.h"
 
 #ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
-#define FREEZE(s) dev_attr_freezer_test.store(&dev, &dev_attr_freezer_test, s, sizeof(s) - 1)
+#define FREEZE_N(s, n) dev_attr_freezer_test.store(&dev, &dev_attr_freezer_test, s, n)
+/* Malformed literals can contain a NUL. Valid requests have variable length. */
+#define FREEZE(s) FREEZE_N(s, sizeof(s) - 1)
+#define SUBMIT(s) FREEZE_N(s, strlen(s))
 
 static void radio_blocked(void)
 {
@@ -327,14 +335,14 @@ static void radio_blocked(void)
 static void check_freezing(void)
 {
 	assert(begins == 1 && h.freeze_attempted && !h.lock.held);
-	assert(system_transition_mutex.held && FREEZE(REQUEST) == -EBUSY);
+	assert(system_transition_mutex.held && SUBMIT(REQUEST) == -EBUSY);
 	radio_blocked();
 	assert(system_transition_mutex.held);
 }
 
 static void reject_busy(void)
 {
-	assert(FREEZE(REQUEST) == -EBUSY);
+	assert(SUBMIT(REQUEST) == -EBUSY);
 	assert(!h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
 	assert(!begins && !users && !thaws);
 }
@@ -342,7 +350,7 @@ static void reject_busy(void)
 static void preconditions(void)
 {
 	admin = false;
-	assert(FREEZE(REQUEST) == -EPERM);
+	assert(SUBMIT(REQUEST) == -EPERM);
 	admin = true;
 	assert(FREEZE("freeze") == -EINVAL);
 	assert(FREEZE("freeze\0") == -EINVAL);
@@ -350,18 +358,34 @@ static void preconditions(void)
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
 	assert(FREEZE("freeze\n") == -EINVAL);
 	assert(FREEZE("freeze-0\n") == -EINVAL);
+#ifndef CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST
 	assert(FREEZE("freeze-4\n") == -EINVAL);
+	assert(FREEZE("freeze-10\n") == -EINVAL);
+	assert(FREEZE("freeze-30\n") == -EINVAL);
+#endif
+	assert(FREEZE("freeze-31\n") == -EINVAL);
+	assert(FREEZE("freeze-99\n") == -EINVAL);
 	assert(FREEZE("freeze-1") == -EINVAL);
 	assert(FREEZE("freeze-1\0") == -EINVAL);
 	assert(FREEZE("freeze-1\n\n") == -EINVAL);
 	assert(FREEZE("freeze-01\n") == -EINVAL);
+	assert(FREEZE("freeze-09\n") == -EINVAL);
+	assert(FREEZE("freeze-010\n") == -EINVAL);
+	assert(FREEZE("freeze-10") == -EINVAL);
+	assert(FREEZE("freeze-10\0") == -EINVAL);
+	assert(FREEZE("freeze-10\r\n") == -EINVAL);
+	assert(FREEZE("freeze-1\0\n") == -EINVAL);
+	assert(FREEZE("freeze-1/\n") == -EINVAL);
+	assert(FREEZE("freeze-1:\n") == -EINVAL);
+	assert(FREEZE("freeze-+1\n") == -EINVAL);
+	assert(FREEZE("freeze- 1\n") == -EINVAL);
 	assert(FREEZE("freeze+1\n") == -EINVAL);
 	assert(FREEZE("free\0e-1\n") == -EINVAL);
 #else
 	assert(FREEZE("freeze-1\n") == -EINVAL);
 #endif
 	mutex_lock(&system_transition_mutex);
-	assert(FREEZE(REQUEST) == -EBUSY);
+	assert(SUBMIT(REQUEST) == -EBUSY);
 	mutex_unlock(&system_transition_mutex);
 	assert(!checks);
 
@@ -399,6 +423,11 @@ static void preconditions(void)
 			continue;
 		idle_round(i);
 		reject_busy();
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+		/* Even a matching stop must not permit a replay or skipped wake. */
+		if (i <= SHIBA_PHOSH_IDLE_CYCLES)
+			assert(SUBMIT(requests[i - 1]) == -EBUSY);
+#endif
 	}
 	idle_round(stopped);
 #endif
@@ -421,7 +450,7 @@ static void attempt(enum failure scenario)
 	radio_blocked();
 	int expected = fault == OK ? (int)strlen(REQUEST) : fault >= PMU_ERROR ? -EIO :
 		fault == USERS_FAIL ? -EAGAIN : fault == THREADS_FAIL ? -ETIMEDOUT : -EBUSY;
-	assert(FREEZE(REQUEST) == expected);
+	assert(SUBMIT(REQUEST) == expected);
 	assert(h.freeze_attempted == !(fault == OK && ANOTHER));
 	assert(!h.lock.held && !system_transition_mutex.held);
 	assert(pm_freezing == (fault == USERS_BUSY) && pm_nosig_freezing == (fault == THREADS_BUSY));
@@ -446,7 +475,7 @@ static void attempt(enum failure scenario)
 	markers = 0;
 #else
 	unsigned int before = checks;
-	assert(FREEZE(REQUEST) == -EBUSY && checks == before);
+	assert(SUBMIT(REQUEST) == -EBUSY && checks == before);
 	assert(h.freeze_attempted && !h.lock.held && !system_transition_mutex.held);
 #endif
 #ifdef TEST_THAW_LINK
@@ -464,9 +493,10 @@ static void attempt(enum failure scenario)
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
 static void reject_others(unsigned int allowed)
 {
-	for (unsigned int i = 0; i < 3; i++) {
+	/* Replays and skipped numbers are syntactically valid but out of order. */
+	for (unsigned int i = 0; i < SHIBA_PHOSH_IDLE_CYCLES; i++) {
 		if (i != allowed)
-			assert(FREEZE(requests[i]) == -EBUSY);
+			assert(SUBMIT(requests[i]) == -EBUSY);
 	}
 	assert(!markers && !h.lock.held && !system_transition_mutex.held);
 #ifdef TEST_THAW_LINK
@@ -584,7 +614,7 @@ static void pcie(enum link_fault scenario)
 
 		assert(LINK("start") == 5 && trained == 1 && !stops);
 		assert(!h.phosh_pcie_ready && h.online && !h.lock.held);
-		reject_others(3);
+		reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 		/* wlan-client.py exercises the real claim and DMA drain. Here
 		 * either missing Wi-Fi activity or unexpected activity in the
 		 * PCIe-only control must make the stop command fail.
@@ -605,9 +635,9 @@ static void pcie(enum link_fault scenario)
 		}
 	}
 	assert(!h.phosh_pcie_ready && !h.lock.held);
-	reject_others(3);
+	reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 	h = (struct shiba_host){};
-	reject_others(3);
+	reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 }
 
 static void trial_links(void)
@@ -695,7 +725,7 @@ static void resume_link(enum link_fault scenario, bool restart)
 	assert(ret == (issue == TRAIN_FAIL ? -ETIMEDOUT : restart ? 7 : 5));
 	if (ret > 0) {
 		assert(dev_attr_ram_idle.show(&dev, NULL, buf) == -EIO);
-		reject_others(3);
+		reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 		h.client = (void *)&dev;
 		h.client_driver = (void *)&dev;
 		h.ram_attempts++;
@@ -711,15 +741,18 @@ static void resume_link(enum link_fault scenario, bool restart)
 	}
 	assert(!h.lock.held && stopped == h.ram_stops && h.ram_failed == (issue != CLEAN));
 	if (issue == CLEAN) {
-		assert(stopped == before + 1 && dev_attr_ram_idle.show(&dev, NULL, buf) == 2);
-		assert(buf[0] == '0' + (int)stopped && !strcmp(buf + 1, "\n"));
+		char expected[16];
+		int len = snprintf(expected, sizeof(expected), "%u\n", stopped);
+
+		assert(stopped == before + 1 && dev_attr_ram_idle.show(&dev, NULL, buf) == len);
+		assert(!strcmp(buf, expected));
 		assert(LINK("stop") == -EINVAL);
 	} else {
 		assert(dev_attr_ram_idle.show(&dev, NULL, buf) == -EIO);
 	}
 	radio_blocked();
 	if (stopped == SHIBA_RAM_LINK_CYCLES || issue != CLEAN)
-		reject_others(3);
+		reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 }
 
 static void resume_faults(bool restart)
@@ -763,7 +796,7 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 			}
 			if (h.phosh_pcie_ready) {
 				/* The prior stop cannot cover the next freeze. */
-				reject_others(3);
+				reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 				if (scenario == OK && !rebind)
 					resume_faults(true);
 				resume_link(CLEAN, true);
@@ -773,8 +806,15 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 				h = (struct shiba_host){};
 #endif
 		}
-		/* Neither failure nor cycle 3 permits a fourth command. */
-		reject_others(3);
+		/* Neither failure nor the last cycle permits another command. */
+		reject_others(SHIBA_PHOSH_IDLE_CYCLES);
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+		if (scenario != OK) {
+			/* The boot-wide latch must survive losing the per-host one. */
+			h.freeze_attempted = false;
+			reject_others(SHIBA_PHOSH_IDLE_CYCLES);
+		}
+#endif
 #ifdef CONFIG_SHIBA_PHOSH_THAW_PCIE_TEST
 		if (!rebind && scenario == OK)
 			trial_links();
@@ -785,7 +825,7 @@ static void sequence(unsigned int last, enum failure scenario, bool rebind)
 		}
 #endif
 		h = (struct shiba_host){};
-		reject_others(3);
+		reject_others(SHIBA_PHOSH_IDLE_CYCLES);
 		_exit(0);
 	}
 	assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status));
@@ -799,20 +839,26 @@ int main(void)
 #ifdef CONFIG_SHIBA_PHOSH_FREEZER_TEST
 	assert(shiba_host_attrs[i++] == &dev_attr_freezer_test.attr);
 #ifdef CONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST
-	for (unsigned int last = 0; last < 3; last++)
+	for (unsigned int n = 0; n < SHIBA_PHOSH_IDLE_CYCLES; n++)
+		assert(snprintf(requests[n], sizeof(requests[n]), "freeze-%u\n",
+				n + 1) == (n < 9 ? 9 : 10));
+	for (unsigned int last = 0; last < SHIBA_PHOSH_IDLE_CYCLES; last++)
 		for (int scenario = REBOOTING; scenario < OK; scenario++)
 			sequence(last, scenario, false);
-	sequence(2, OK, false);
+	sequence(SHIBA_PHOSH_IDLE_CYCLES - 1, OK, false);
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
-	for (unsigned int last = 0; last < 3; last++)
+	for (unsigned int last = 0; last < SHIBA_PHOSH_IDLE_CYCLES; last++)
 		sequence(last, OK, true);
 #else
-	sequence(2, OK, true);
+	sequence(SHIBA_PHOSH_IDLE_CYCLES - 1, OK, true);
 #endif
 	puts("Ordered Phosh idle cycles passed command, failure, rebind and boot-wide limit checks.");
 #ifdef CONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST
 	assert(shiba_host_attrs[i++] == &dev_attr_ram_idle.attr);
-#ifdef CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST
+#ifdef CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST
+	assert(SHIBA_RAM_LINK_CYCLES == 31);
+	puts("Thirty ordered Phosh wakes passed with one Wi-Fi restart each and 31 verified stops.");
+#elif defined(CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST)
 	assert(SHIBA_RAM_LINK_CYCLES == 4);
 	puts("Each Phosh thaw earned one Wi-Fi restart. Four stops exhausted the radio budget.");
 #else

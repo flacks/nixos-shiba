@@ -29,9 +29,13 @@ def prepare(driver, work):
     if latch in host[:begin]:
         idle += ("\n#if defined(CONFIG_SHIBA_WLAN_CLIENT_PREFLIGHT) || defined(TEST_CLIENT)\n"
                  + latch + "\n#endif\n")
-    # Preserve the profile guards on the two-, four- and eight-start limits.
-    if "#define SHIBA_RAM_LINK_CYCLES " in host:
-        limit = host.index("#define SHIBA_RAM_LINK_CYCLES ")
+    # The per-wake radio budget depends on the preceding idle-cycle limit.
+    # Keep both definitions and their real profile guards when present.
+    for name in ("SHIBA_PHOSH_IDLE_CYCLES", "SHIBA_RAM_LINK_CYCLES"):
+        define = f"#define {name} "
+        if define not in host:
+            continue
+        limit = host.index(define)
         start_guard = host.rindex("\n#if", 0, limit)
         idle += host[start_guard:host.index("\n#endif", limit) + len("\n#endif")]
     (work / "client-checks.h").write_text(
@@ -80,6 +84,8 @@ def main():
                     "-DCONFIG_SHIBA_PHOSH_IDLE_CYCLES_TEST=1", "-DCONFIG_SHIBA_PHOSH_WIFI_RESUME_TEST=1"]
                 if "config SHIBA_PHOSH_WIFI_CYCLES_TEST" in configs:
                     variants["cycles"] = variants["resume"] + ["-DCONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=1"]
+                    if "config SHIBA_PHOSH_WIFI_ENDURANCE_TEST" in configs:
+                        variants["endurance"] = variants["cycles"] + ["-DCONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=1"]
         if "config SHIBA_PHOSH_THAW_PCIE_TEST" in configs:
             variants["client"] = ["-DCONFIG_SHIBA_WLAN_CLIENT=1", "-DCONFIG_SHIBA_WLAN_MSI=1"]
             variants["thaw"] = variants["client"] + [

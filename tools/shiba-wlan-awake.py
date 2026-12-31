@@ -228,9 +228,11 @@ rmdir "$attempt"
 """
 
 
-def operation(action, number, guard, stage, *, held=False):
+def operation(action, number, guard, stage, *, held=False, endurance=False):
     """Use the ordinary USB activation frames only when starting a radio."""
-    if action not in ("start", "stop") or type(number) is not int or not 1 <= number <= 8:
+    if type(endurance) is not bool or action not in ("start", "stop"):
+        raise ValueError
+    if type(number) is not int or not 1 <= number <= (31 if endurance else 8):
         raise ValueError
     if (action == "start") != bool(stage):
         raise ValueError

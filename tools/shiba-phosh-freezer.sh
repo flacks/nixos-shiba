@@ -19,10 +19,16 @@ thaw_wifi=0
 wifi_resume=0
 wifi_resume_power=0
 wifi_cycle=
+wifi_endurance=0
 observe_reload=0
 power_irq=
 if (($#)); then
-    if [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power ]]; then
+    if [[ $1 == --wifi-endurance ]]; then
+        [[ $# == 3 && $3 == --observe-reload && $2 =~ ^([1-9]|[12][0-9]|30)$ ]]
+        wifi_cycle=$2
+        wifi_endurance=1
+        observe_reload=1
+    elif [[ $1 == --wifi-cycles || $1 == --wifi-cycles-power ]]; then
         if [[ $# == 3 && $3 == --observe-reload ]]; then
             observe_reload=1
         else
@@ -37,7 +43,7 @@ if (($#)); then
     case $1 in
         --thaw-wifi) thaw_wifi=1 ;&
         --thaw-pcie) thaw_pcie=1 ;&
-        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power)
+        --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|--wifi-endurance)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -155,6 +161,15 @@ elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_cycles(=|$)' >/dev
      grep -q '^CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=' <<<"$config"; then
     exit 1
 fi
+if ((wifi_endurance)); then
+    [[ $(tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)') == shiba.phosh_wifi_endurance=1 ]]
+    [[ $(grep '^CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y ]]
+    # Keep the full wake history even when the bootloader requests 1024K.
+    [[ $(grep '^CONFIG_LOG_BUF_SHIFT=' <<<"$config") == CONFIG_LOG_BUF_SHIFT=22 ]]
+elif tr ' ' '\n' </proc/cmdline | grep -E '^shiba\.phosh_wifi_endurance(=|$)' >/dev/null ||
+     grep -q '^CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=' <<<"$config"; then
+    exit 1
+fi
 for setting in FREEZER SHIBA_PHOSH_FREEZER_TEST SHIBA_UFS_FREEZER_TEST SHIBA_WDT_DIAGNOSTICS; do
     grep -Fxq "CONFIG_$setting=y" <<<"$config"
 done
@@ -233,7 +248,7 @@ power_count() {
 # fallback can increment the IRQ count without having woken the system.
 wifi_wakes() {
     dmesg --kernel --notime --color=never | awk -v irq="$power_irq" -v expected="$1" \
-        -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" '
+        -v key="$wifi_resume_power" -v prior="$((first_cycle-1))" -v endurance="$wifi_endurance" '
         /phosh idle cycle=/ {
             if (started != seen || (prior && restarts != started)) bad=1
             started++
@@ -242,8 +257,8 @@ wifi_wakes() {
         /shiba-dpm: power_irq=/ {
             seen++
             timer=!(key && seen==1)
-            # The first invocation may have requested either wake source.
-            if (prior && seen==1) timer=($5=="fallback=1")
+            # Only the three-cycle profile permits a physical first wake.
+            if (!endurance && prior && seen==1) timer=($5=="fallback=1")
             if (started!=seen || NF!=7 || $1!="PM:" || $2!="shiba-dpm:" ||
                 $3!="power_irq=" irq || $4!="entered=1" || $5!="fallback=" timer ||
                 $6!~/^returned_us=[1-9][0-9]*$/ || $7!="masked=13") bad=1

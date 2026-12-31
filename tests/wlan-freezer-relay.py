@@ -37,6 +37,7 @@ RETAINED = b"[  104.706330] " + RETAINED_MARKER
 WLUN = b"[  104.706342] " + WLUN_MARKER
 QUEUES = b"[  104.706352] " + QUEUE_MARKER
 QUIET = b"[  104.706437] shiba-ufs: frozen scsi=0 mgmt=0 tm=0 uic=0\n"
+LOG_SIZE = b"[    0.000000] printk: log buffer data + meta data: 4194304 + 8388608 = 12582912 bytes\n"
 TOTALS = b"[  104.706400] shiba-ufs: totals scsi=4097 mgmt=20 tm=0 uic=82\n"
 COUNTERS = TOTALS + QUIET
 QUEUE_REPORT = QUEUES + COUNTERS
@@ -188,6 +189,7 @@ class FreezerRelay(unittest.TestCase):
     def invoke(self, argv, payload):
         self.assertEqual(argv[:-1], ["fake-ssh"])
         command = argv[-1]
+        self.assertLess(len(command.encode()), 128 * 1024)
         self.assertNotIn("synthetic-profile", command)
         self.assertNotIn("xxxx", command)
         self.assertNotIn("station.cred", command)
@@ -199,7 +201,8 @@ class FreezerRelay(unittest.TestCase):
                 self.assertNotIn("--wait", command)
                 self.assertIn("--property=LimitCORE=0", command)
                 self.assertIn("--property=StandardOutput=null --property=StandardError=null", command)
-                self.assertIn("--property=RuntimeMaxSec=1800s", command)
+                limit = 7200 if self.action == "phosh-endurance" else 1800
+                self.assertIn(f"--property=RuntimeMaxSec={limit}s", command)
             else:
                 self.assertIn("systemd-run --unit=shiba-freezer-cycle --pipe --wait", command)
             self.assertIn("--setenv=PATH=/run/current-system/sw/bin", command)
@@ -362,11 +365,15 @@ class FreezerRelay(unittest.TestCase):
                 self.assertIn('flock -n "$2"', script)
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
-    def individual_wakes(self, number):
+    def individual_wakes(self, number, *, endurance=False):
         self.phosh_setup()
-        self.config.write_bytes(self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n")
-        self.base.write("proc/cmdline", (self.root / "proc/cmdline").read_bytes().strip() +
-                        b" shiba.phosh_wifi_cycles=1\n")
+        config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
+        flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
+        if endurance:
+            config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
+            flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
+        self.config.write_bytes(config)
+        self.base.write("proc/cmdline", flags + b"\n")
         self.args.round = number
         self.base.write("timing", b"15120 430 1820\n")
 
@@ -374,7 +381,8 @@ class FreezerRelay(unittest.TestCase):
             return (f"radio cycle={n} irq=1 drained=1 restored=1\nphosh idle cycle={n} begin\n".encode() +
                     QUIET + b"phosh freezer thawed host idle\nphosh Wi-Fi restart after thaw\n")
 
-        self.base.write("log", START + b"".join(event(n) + START for n in range(1, number)))
+        boot = LOG_SIZE if endurance else b""
+        self.base.write("log", boot + START + b"".join(event(n) + START for n in range(1, number)))
         self.base.write("event", event(number))
 
     def test_individual_rejoin(self):
@@ -391,20 +399,23 @@ class FreezerRelay(unittest.TestCase):
             self.assertIn("rmdir /run/shiba-phosh-thawed", start)
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
-    def standby(self, power=False, mode=None):
-        self.individual_wakes(1)
+    def standby(self, power=False, mode=None, *, endurance=False):
+        cycles = 30 if endurance else 3
+        self.individual_wakes(1, endurance=endurance)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
         self.base.write("state", b"inactive\n")
         self.folder = self.root / "run/shiba-standby"
         action = "phosh-power-standby" if power else "phosh-standby"
+        if endurance:
+            action = "phosh-endurance"
         self.assertEqual(self.cycle(action), {"armed": True, "power": power})
         self.assertFalse((self.folder / "input").exists())
         self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
         for path in self.folder.iterdir():
             self.assertTrue(path.is_file())
             self.assertNotIn(profile, path.read_bytes())
-        for n in (1, 2, 3):
+        for n in range(1, cycles + 1):
             self.assertIn(f"number={n}\n", (self.folder / f"stop{n}").read_text())
             start = (self.folder / f"start{n+1}").read_text()
             self.assertIn(f"number={n+1}\n", start)
@@ -412,11 +423,72 @@ class FreezerRelay(unittest.TestCase):
         self.assertEqual((self.folder / "keys").read_bytes(),
                          (fixture["TOOLS"] / "shiba-side-keys.pl").read_bytes())
         self.get.reset_mock()
-        self.individual_wakes(4)
+        self.individual_wakes(cycles + 1, endurance=endurance)
         self.args.round = None
         self.record = self.folder / "result"
-        self.rows = b"1100 0 700 3000 9800 1500 9000 42\n" * 3
+        self.rows = b"1100 0 700 3000 9800 1500 9000 42\n" * cycles
         self.record.write_bytes(self.rows)
+
+    def test_endurance_complete(self):
+        self.standby(endurance=True)
+        self.base.write("proc/cmdline", (self.root / "proc/cmdline").read_bytes().replace(b" log_buf_len=1024K", b""))
+        report = self.cycle("standby-result")
+        self.assertFalse(report["power"])
+        self.assertEqual([row["headroom_s"] for row in report["cycles"]], [42] * 30)
+        self.record.write_bytes((b"999999 " * 7 + b"60\n") * 30)
+        cycles = self.cycle("standby-result")["cycles"]
+        self.assertEqual([row["feed_ms"] for row in cycles], [999999] * 30)
+        self.get.assert_not_called()
+
+    def test_endurance_reject_wrong_history_or_result(self):
+        self.standby(endurance=True)
+        row = self.rows.splitlines(keepends=True)[0]
+        for raw in (row * 3, row * 29, row * 31, row * 29 + row.replace(b" 42\n", b" 41\n")):
+            self.record.write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.cycle("standby-result")
+        self.record.write_bytes(self.rows)
+        (self.folder / "ready").write_bytes(b"power\n")
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
+        (self.folder / "ready").write_bytes(b"timer\n")
+        log = self.root / "log"
+        log.write_bytes(log.read_bytes().replace(b"radio cycle=29 ", b"radio cycle=28 "))
+        with self.assertRaises(ValueError):
+            self.cycle("standby-result")
+        self.get.assert_not_called()
+
+    def test_endurance_effective_log_size(self):
+        self.individual_wakes(1, endurance=True)
+        self.args.round = None
+        cmdline = self.root / "proc/cmdline"
+        cmdline.write_bytes(cmdline.read_bytes().replace(b"log_buf_len=1024K", b"log_buf_len=4M"))
+        small = LOG_SIZE.replace(b"4194304 + 8388608 = 12582912", b"1048576 + 2097152 = 3145728")
+        for log in (b"", small, LOG_SIZE * 2, LOG_SIZE + small, LOG_SIZE.replace(b"8388608", b"unknown"),
+                    LOG_SIZE.replace(b"bytes", b"bytes trailing"), b"extra " + LOG_SIZE):
+            self.base.write("log", log + START)
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                self.cycle("phosh-endurance")
+            self.get.assert_not_called()
+
+    def test_endurance_boot_flags(self):
+        self.individual_wakes(1, endurance=True)
+        self.args.round = None
+        cmdline = self.root / "proc/cmdline"
+        flags = cmdline.read_bytes().strip()
+        for flag in (b"shiba.phosh_wifi_cycles=1", b"shiba.phosh_wifi_endurance=1"):
+            for invalid in (flags.replace(flag, b""), flags + b" " + flag,
+                            flags.replace(flag, flag.split(b"=")[0] + b"=0")):
+                cmdline.write_bytes(invalid + b"\n")
+                with self.subTest(cmdline=invalid), self.assertRaises(ValueError):
+                    self.cycle("phosh-endurance")
+                self.get.assert_not_called()
+        self.individual_wakes(1)
+        self.args.round = None
+        cmdline.write_bytes(flags + b"\n")
+        with self.assertRaises(ValueError):
+            self.cycle("phosh-standby")
+        self.get.assert_not_called()
 
     def test_standby_complete(self):
         self.standby()
