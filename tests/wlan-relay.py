@@ -25,7 +25,7 @@ UNPLUGGED_CALLBACKS = (CALLBACK_UNPLUGGED, CALLBACK_UNPLUGGED_POWER)
 CALLBACK_ACTIONS = (*WIRED_CALLBACKS, *UNPLUGGED_CALLBACKS)
 STANDBY = ("phosh-standby", "phosh-power-standby", "phosh-endurance", "phosh-unplugged", *CALLBACK_ACTIONS)
 STANDBY_CLI = (*STANDBY, "phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks", "phosh-wifi-domains",
-               "phosh-wifi-gpu-meter")
+               "phosh-wifi-gpu-meter", "phosh-wifi-main-meter")
 STANDBY_OPS = STANDBY + ("standby-result",)
 ENDURANCE = b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
 UNPLUGGED = b"CONFIG_SHIBA_PHOSH_WIFI_UNPLUGGED_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"

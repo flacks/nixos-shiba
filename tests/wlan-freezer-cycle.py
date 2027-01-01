@@ -98,6 +98,7 @@ class FreezerCycle(unittest.TestCase):
                    "phosh-wifi-ticks": ["--wifi-ticks", str(self.number)],
                    "phosh-wifi-domains": ["--wifi-domains", str(self.number)],
                    "phosh-wifi-gpu-meter": ["--wifi-gpu-meter", str(self.number)],
+                   "phosh-wifi-main-meter": ["--wifi-main-meter", str(self.number)],
                    "phosh-endurance": ["--wifi-endurance", str(self.number)],
                    "phosh-unplugged": ["--wifi-unplugged", str(self.number)],
                    "phosh-power-rejoin": ["--wifi-cycles-power", "1"]}
@@ -105,7 +106,7 @@ class FreezerCycle(unittest.TestCase):
             "phosh-endurance", "phosh-unplugged", "phosh-wifi-callbacks", "phosh-wifi-callbacks-power",
             "phosh-wifi-callbacks-unplugged", "phosh-wifi-callbacks-unplugged-power",
             "phosh-wifi-meter", "phosh-wifi-meter-long", "phosh-wifi-ticks", "phosh-wifi-domains",
-            "phosh-wifi-gpu-meter")
+            "phosh-wifi-gpu-meter", "phosh-wifi-main-meter")
         self.assertEqual(args, ["systemd-inhibit", "--what=handle-power-key", "--mode=block",
                                 "--who=shiba-keys", "--why=WiFi-resume", "bash",
                                 "-s", "--", *options[self.phosh]])
@@ -362,7 +363,7 @@ class FreezerCycle(unittest.TestCase):
                      ["phosh-unplugged", "1"], ["phosh-wifi-callbacks", "1"], ["phosh-wifi-callbacks-power", "1"],
                      ["phosh-wifi-callbacks-unplugged", "1"], ["phosh-wifi-callbacks-unplugged-power", "1"],
                      ["phosh-wifi-meter", "1"], ["phosh-wifi-meter-long", "1"], ["phosh-wifi-ticks", "1"],
-                     ["phosh-wifi-domains", "1"], ["phosh-wifi-gpu-meter", "1"]):
+                     ["phosh-wifi-domains", "1"], ["phosh-wifi-gpu-meter", "1"], ["phosh-wifi-main-meter", "1"]):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 parse(args)
 
@@ -384,7 +385,7 @@ class FreezerCycle(unittest.TestCase):
                           (1, "phosh-unplugged"), (1, "phosh-wifi-callbacks"), (1, "phosh-wifi-callbacks-power"),
                           (1, "phosh-wifi-callbacks-unplugged"), (1, "phosh-wifi-callbacks-unplugged-power"),
                           (1, "phosh-wifi-meter"), (1, "phosh-wifi-meter-long"), (1, "phosh-wifi-ticks"),
-                          (1, "phosh-wifi-domains"), (1, "phosh-wifi-gpu-meter")):
+                          (1, "phosh-wifi-domains"), (1, "phosh-wifi-gpu-meter"), (1, "phosh-wifi-main-meter")):
             self.rejoin_trial(n, action)
             self.refused()
         self.assertEqual(self.station.history, [])

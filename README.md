@@ -240,6 +240,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   [Two GPU rails](docs/phosh.md#power-on-the-gpu-core-and-l2-rails)
   averaged 11.14 mW combined across three device PM cycles. The meter
   includes entry and resume and leaves other GPU supplies unmeasured.
+  In a [separate three-cycle test](docs/phosh.md#power-on-the-memory-interface-interconnect-and-little-cpu-rails),
+  VDD_INT averaged 120.5 mW, the two little CPU rails 100.0 mW
+  combined and the memory interface 40.4 mW. These four rails alone
+  exceeded the power budget for 29 mA at the observed battery voltage.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

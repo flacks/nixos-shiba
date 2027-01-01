@@ -27,16 +27,17 @@ meter_long=0
 ticks=0
 tickless=0
 domains=0
-gpu_meter=0
+rail_meter=
 observe_reload=0
 power_irq=
 if (($#)); then
     if [[ $1 == --wifi-unplugged || $1 == --wifi-callbacks-unplugged ||
           $1 == --wifi-callbacks-unplugged-power || $1 == --wifi-meter || $1 == --wifi-meter-long ||
-          $1 == --wifi-ticks || $1 == --wifi-domains || $1 == --wifi-gpu-meter ]]; then
+          $1 == --wifi-ticks || $1 == --wifi-domains || $1 == --wifi-gpu-meter || $1 == --wifi-main-meter ]]; then
         [[ $# == 3 && $3 == --observe-reload && $2 =~ ^[123]$ ]]
-        if [[ $1 == --wifi-gpu-meter ]]; then gpu_meter=1; fi
-        if [[ $1 == --wifi-domains ]] || ((gpu_meter)); then domains=1; fi
+        if [[ $1 == --wifi-gpu-meter ]]; then rail_meter=gpu; fi
+        if [[ $1 == --wifi-main-meter ]]; then rail_meter=main; fi
+        if [[ $1 == --wifi-domains || -n $rail_meter ]]; then domains=1; fi
         if [[ $1 == --wifi-ticks ]] || ((domains)); then ticks=1; fi
         if [[ $1 == --wifi-meter-long ]] || ((ticks)); then meter_long=1; fi
         if [[ $1 == --wifi-meter ]] || ((meter_long)); then meter=1; callbacks=1; fi
@@ -70,7 +71,7 @@ if (($#)); then
         --idle-cycles|--wifi-resume|--wifi-resume-power|--wifi-cycles|--wifi-cycles-power|\
         --wifi-endurance|--wifi-unplugged|--wifi-callbacks|--wifi-callbacks-power|\
         --wifi-callbacks-unplugged|--wifi-callbacks-unplugged-power|--wifi-meter|--wifi-meter-long|\
-        --wifi-ticks|--wifi-domains|--wifi-gpu-meter)
+        --wifi-ticks|--wifi-domains|--wifi-gpu-meter|--wifi-main-meter)
             if [[ $1 == --wifi-*-power ]]; then wifi_resume_power=1; fi
             if [[ $1 == --wifi-* ]]; then wifi_resume=1; fi
             idle_cycles=1 ;&
@@ -117,11 +118,14 @@ if ((domains)); then
 elif grep -q '^CONFIG_SHIBA_PHOSH_DOMAIN_TEST=' <<<"$config"; then
     exit 1
 fi
-if ((gpu_meter)); then
-    [[ $(grep '^CONFIG_SHIBA_PHOSH_GPU_METER_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y ]]
-elif grep -q '^CONFIG_SHIBA_PHOSH_GPU_METER_TEST=' <<<"$config"; then
-    exit 1
-fi
+for source in gpu main; do
+    setting="CONFIG_SHIBA_PHOSH_${source^^}_METER_TEST"
+    if [[ $rail_meter == "$source" ]]; then
+        [[ $(grep "^$setting=" <<<"$config") == "$setting=y" ]]
+    elif grep -q "^$setting=" <<<"$config"; then
+        exit 1
+    fi
+done
 if ((meter_long)); then
     [[ $(grep '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config") == CONFIG_SHIBA_PHOSH_METER_LONG_TEST=y ]]
 elif grep -q '^CONFIG_SHIBA_PHOSH_METER_LONG_TEST=' <<<"$config"; then
@@ -432,7 +436,7 @@ callback_report() {
         -v radio="$wifi_resume" -v prior="$((first_cycle-1))" -v power="$power_irq" \
         -v key="$wifi_resume_power" -v unplugged="$wifi_unplugged" -v meter="$meter" \
         -v extended="$meter_long" -v countdown="${2:-0}" -v ticks="$ticks" -v tickless="$tickless" \
-        -v domains="$domains" -v gpu_meter="$gpu_meter" '
+        -v domains="$domains" -v rail_meter="$rail_meter" '
         BEGIN {step = initial = radio ? "begin" : (idle ? "timer" : "callbacks")}
         function in_window(start, finish, limit) {
             return start ~ /^[1-9][0-9]*$/ && finish ~ /^[1-9][0-9]*$/ &&
@@ -519,28 +523,32 @@ callback_report() {
         }
         idle && /shiba-dpm: irqs=/ {
             if (step!="irqs" || $0 != "PM: shiba-dpm: irqs=" irq[2] " masked=" irq[2] " unmasked=" irq[2]) bad=1
-            step=gpu_meter ? "scsi" : meter ? "resume" : completed<=prior ? "restart" : "done"
+            step=rail_meter ? "scsi" : meter ? "resume" : completed<=prior ? "restart" : "done"
         }
-        gpu_meter && /shiba-ufs: scsi bus/ {
+        rail_meter && /shiba-ufs: scsi bus/ {
             if (step!="scsi" || $0!="shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1") bad=1
-            step="gpu"
+            step="rails"
         }
-        /shiba-dpm: gpu_meter/ {
-            if (step!="gpu" || $0 !~ /^PM: shiba-dpm: gpu_meter=[0-9,]+$/) bad=1
+        /shiba-dpm: (gpu|main)_meter/ {
             split($3, raw, "=")
-            if (split(raw[2], rail, ",")!=5) bad=1
-            for (i=1; i<=5; i++)
+            if (step!="rails" || $0 !~ /^PM: shiba-dpm: (gpu|main)_meter=[0-9,]+$/ ||
+                raw[1]!=rail_meter "_meter") bad=1
+            fields=rail_meter=="main" ? 6 : 5
+            if (split(raw[2], rail, ",")!=fields) bad=1
+            for (i=1; i<=fields; i++)
                 if (rail[i] !~ /^(0|[1-9][0-9]{0,12})$/ || rail[i]>=2199023255552) bad=1
             # At 125 Hz each sample spans 8000 us. Allow 5% clock error.
             delta=(rail[2]*8000 - rail[1])*20
             if (rail[1]<17000000 || rail[1]>23000000 || rail[1]<waits_us ||
-                delta < -rail[1] || delta > rail[1] || !rail[5]) bad=1
-            gpu_line=NR
+                delta < -rail[1] || delta > rail[1]) bad=1
+            # Require AoC for the GPU meter and both MIF and VDD_INT for the main meter.
+            if (!rail[5] || (rail_meter=="main" && !rail[3])) bad=1
+            rail_line=NR
             step="prepared"
         }
-        gpu_meter && /shiba-dpm: prepared=/ {
+        rail_meter && /shiba-dpm: prepared=/ {
             split($3, devices, "="); split($5, down, "="); split($6, up, "=")
-            if (step!="prepared" || NR!=gpu_line+1 || devices[2] !~ /^[1-9][0-9]{0,4}$/ ||
+            if (step!="prepared" || NR!=rail_line+1 || devices[2] !~ /^[1-9][0-9]{0,4}$/ ||
                 down[2] !~ /^[1-9][0-9]{0,4}$/ || up[2] !~ /^[1-9][0-9]{0,4}$/ ||
                 devices[2]>65535 || down[2]>devices[2] || up[2]>devices[2] ||
                 $0!="PM: shiba-dpm: prepared=" devices[2] " completed=" devices[2] " prepare_calls=" down[2] " complete_calls=" up[2]) bad=1

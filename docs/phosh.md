@@ -3002,6 +3002,96 @@ reconnect. The transmit drop counter increased by one between the
 transfers. All four error and drop counters held steady during each
 transfer. The final direct storage readback passed.
 
+#### Power on the memory interface, interconnect and little CPU rails
+
+Use `stablePhoshWifiMainMeterKernel` for a temporary USB boot with
+the [domain procedure](#power-domain-status-around-the-idle-wait).
+Select `--phosh-wifi-main-meter` for the image test and packer,
+`--defer-wifi` when packing, `phosh-wifi-main-meter` for the worker
+and `--wifi-main-meter` for replay. The main and GPU meter profiles
+are mutually exclusive. Run `python3 -IB tests/phosh-gpu-meter.py`
+with the shared driver tree to simulate both PMICs.
+
+On this profile the existing `sec-pmic-acpm` driver connects the
+meter after the S2MPG14 regulator probe succeeds. The meter uses
+ACPM channel 2, Speedy channel 0 and bank `0x0a`. Its operations
+leave the regulator access tables unchanged. If the meter probe
+fails, the regulators remain available and the experiment stops
+before device PM. Keep all other meter clients off this boot.
+Each latch consumes the accumulations on all twelve channels.
+
+| Initial state | CTRL1/2 | Mode and sensor enables | Muxes in channel order |
+| --- | --- | --- | --- |
+| Inherited | `10 3a` | `00 00 ff 0f ff 01` | `01 02 03 04 05 06 07 08 36 09 5d 5e` |
+| Unrouted | `0c 3b` | `ff 0f ff 0f 00 00` | All twelve zero |
+
+The driver checks these 20 bytes at probe and before each cycle.
+With inherited routes it enables the meter and requests latches.
+With no routes it first configures 125 Hz power accumulation for
+just the four inputs below. The two BUCKEN bytes select sensors.
+The driver turns acquisition off before restoring any routes and
+requires a full readback of the original configuration before
+publishing a result. The [GPU test](#power-on-the-gpu-core-and-l2-rails)
+describes the shared timing and cleanup checks.
+
+| Channel | Supply | Replay field | Power scale in IQ30 mW |
+| ---: | --- | --- | ---: |
+| 0 | BUCK1M | `mif` | 7374600 |
+| 3 | BUCK4M | `cpucl0` | 14749200 |
+| 4 | BUCK5M | `vdd_int` | 22123801 |
+| 9 | BUCK9M | `cpucl0_m` | 7374600 |
+
+Replay reports `dpm_main_meter` with `elapsed_us`, `count`, and
+each channel's 41-bit `sum` and `average_mw`. Both MIF and VDD_INT
+must have nonzero accumulations. Each mean is the sum multiplied
+by its scale and divided by `count × 2³⁰`. The MIF channel measures
+the memory interface supply. Other memory supplies fall outside
+this measurement.
+
+On December 31 the Pixel started with all twelve routes disconnected.
+It completed three tickless cycles during 375 seconds on battery.
+The driver verified the original idle settings after every cycle.
+
+| Cycle | Meter interval | Long wait | Samples | MIF | CPUCL0 | VDD_INT | CPUCL0_M |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20.347 s | 19.696 s | 2539 | 40.825 mW | 85.965 mW | 121.394 mW | 15.601 mW |
+| 2 | 18.898 s | 18.252 s | 2358 | 40.255 mW | 84.181 mW | 120.050 mW | 15.471 mW |
+| 3 | 19.615 s | 18.964 s | 2449 | 40.154 mW | 83.581 mW | 119.936 mW | 15.248 mW |
+
+The meter covered 58.860 seconds, including 56.912 seconds in the
+three long waits. The nine CPUs saw 561 timer interrupts during those
+waits. All eight sampled domains reported power at all five checkpoints
+in each cycle. Duration-weighted mean power was 120.48 mW on VDD_INT,
+84.60 mW on CPUCL0, 15.44 mW on CPUCL0_M and 40.42 mW on MIF.
+The four rails averaged 260.93 mW combined.
+
+At the 4.25–4.26 V sampled on resume, a 29 mA battery budget allows
+about 123 mW for the entire phone. These four rails alone correspond
+to about 61 mA before conversion losses. The measurement includes
+device entry and resume, excludes the Wi-Fi restart and covers only
+part of the unplugged interval. It cannot give a steady-state sleep
+current or establish what a change to one domain would save. This
+test uses the kernel idle loop with the storage controller powered.
+It does not enter firmware deep sleep.
+
+The trial kernel has `CONFIG_PM_DEVFREQ=y` with the ACPM clock,
+CPU frequency and CPU idle drivers disabled. After returning to the
+installed kernel, `/sys/class/devfreq` had no devices. The supplied
+tree includes both MIF and INT frequency nodes. Their presence
+does not establish the rates in effect during a wait. The Zuma
+[ACPM channel policy](acpm-channel-policy.md) still admits only
+the PMIC queue. This experiment sends no frequency requests.
+
+All three cycles completed PM for 712 devices, restored 430 noirq
+entries and 13 interrupts, and issued zero UFS commands while frozen.
+The lock screen and keyboard processes survived. Wi-Fi regained IPv4
+in 16.45, 16.41 and 16.36 seconds after thaw. USB returned on the
+same boot with zero controller errors. Wi-Fi sent and received
+446.1/428.4 Mbit/s after the third wake and 427.2/436.1 Mbit/s
+after a forced reconnect. The transmit drop counter rose by one
+between transfers. All four error and drop counters stayed flat
+during each transfer. The final direct storage readback passed.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

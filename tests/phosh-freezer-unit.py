@@ -631,25 +631,33 @@ for cycle, masks in zip(tickless_good["cycles"], ([0, 1, 15, 128, 255], [255] * 
     line = "PM: shiba-dpm: domains=" + ",".join(f"{mask:02x}" for mask in masks)
     domains_run.insert(domains_run.index(CALLBACKS_REPORT, start), line)
     domains_good["cycles"].append(dict(cycle, dpm_domains=masks))
+
+
+def rail_run(source, rows, scales):
+    run = domains_run.copy()
+    expected = dict(domains_good, cycles=[])
+    for cycle, sums in zip(domains_good["cycles"], rows, strict=True):
+        start = run.index(f"{CYCLE}{cycle['cycle']} begin")
+        line = f"PM: shiba-dpm: {source}_meter=20000000,2500," + ",".join(map(str, sums))
+        run.insert(run.index(DPM, start), line)
+        stats = dict(elapsed_us=20000000, count=2500)
+        for total, (name, scale) in zip(sums, scales.items(), strict=True):
+            stats[name] = dict(sum=total, average_mw=total * scale / (2500 << 30))
+        expected["cycles"].append({**cycle, f"dpm_{source}_meter": stats})
+    return run, expected
+
+
 gpu_profile = dict(wifi_gpu_meter=True, standby=meter_long_report)
-gpu_run = domains_run.copy()
-gpu_good = dict(domains_good, cycles=[])
-gpu_prefix = "PM: shiba-dpm: gpu_meter="
-for cycle, sums in zip(domains_good["cycles"], ((0, 0, 1), (2500, 5000, 7500), (2**41 - 1, 1, 260)),
-                       strict=True):
-    start = gpu_run.index(f"{CYCLE}{cycle['cycle']} begin")
-    line = gpu_prefix + "20000000,2500," + ",".join(map(str, sums))
-    gpu_run.insert(gpu_run.index(DPM, start), line)
-    g3d, l2, aoc = sums
-    stats = dict(elapsed_us=20000000, count=2500,
-                 g3d=dict(sum=g3d, average_mw=g3d * 14749200 / (2500 << 30)),
-                 g3d_l2=dict(sum=l2, average_mw=l2 * 7374600 / (2500 << 30)),
-                 aoc=dict(sum=aoc, average_mw=aoc * 7374600 / (2500 << 30)))
-    gpu_good["cycles"].append(dict(cycle, dpm_gpu_meter=stats))
+gpu_run, gpu_good = rail_run("gpu", ((0, 0, 1), (2500, 5000, 7500), (2**41 - 1, 1, 260)),
+                             dict(g3d=14749200, g3d_l2=7374600, aoc=7374600))
+main_profile = dict(wifi_main_meter=True, standby=meter_long_report)
+main_run, main_good = rail_run("main", ((1, 0, 2, 0), (2500, 5000, 7500, 10000), (1, 2, 3, 2**41 - 1)),
+                               dict(mif=7374600, cpucl0=14749200, vdd_int=22123801, cpucl0_m=7374600))
 for run, profile, expected, option, opposite in (
         (tickless_run, tickless_profile, tickless_good, "nohz=on", "nohz=off"),
         (domains_run, domains_profile, domains_good, "nohz=on", "nohz=off"),
         (gpu_run, gpu_profile, gpu_good, "nohz=on", "nohz=off"),
+        (main_run, main_profile, main_good, "nohz=on", "nohz=off"),
         (periodic_run, periodic_profile, periodic_good, "nohz=off", "nohz=on")):
     assert report(capture(run), **profile) == expected
     wrapped = [BANNER, meter_long[1] + " \\", "Kernel command line: " + option, *run[2:]]
@@ -693,27 +701,37 @@ for i, line in enumerate(domains_run):
     for bad in ("00,01,0f,80", "00,01,0f,80,ff,00", "0,01,0f,80,ff", "00,01,0F,80,ff",
                 "00,01,0f,80,100", "00,01,gg,80,ff", "00,01,0f,80,ff ", "00,01,0f, 80,ff"):
         reject(prefix + ["PM: shiba-dpm: domains=" + bad] + suffix, **domains_profile)
-reject(domains_run, **gpu_profile)
-reject(gpu_run, **domains_profile)
-reject(gpu_run, wifi_domains=True, **gpu_profile)
-gpu_rows = [(i, line) for i, line in enumerate(gpu_run) if line.startswith(gpu_prefix)]
-for n, (i, line) in enumerate(gpu_rows):
-    prefix, suffix = gpu_run[:i], gpu_run[i + 1:]
-    # A plausible 125 Hz count cannot rescue a window shorter than the three waits.
-    waits_us = 205075 + 204050 + 19200000 + n
-    reject(prefix + [gpu_prefix + f"{waits_us - 1},2451,0,0,1"] + suffix, **gpu_profile)
-    for wrong in ([], [line, line], [line, PRIVATE]):
-        reject(prefix + wrong + suffix, **gpu_profile)
-    reject(prefix[:-1] + [line, prefix[-1]] + suffix, **gpu_profile)
-    for bad in ("16999999,2125,0,0,1", "23000001,2875,0,0,1", "20000001,2375,0,0,1",
-                "19999999,2625,0,0,1", "20000000,0,0,0,1", "20000000,2500,1,1,0",
-                "20000000,2500,0,1", "20000000,2500,0,0,1,2", "20000000,02500,0,0,1",
-                "20000000,2500,00,0,1", "20000000,2500,0,-1,1", "20000000,2500,0,0,1 ",
-                f"20000000,2500,{2**41},0,1", f"20000000,2500,0,{2**41},1", f"20000000,2500,0,0,{2**41}"):
-        reject(prefix + [gpu_prefix + bad] + suffix, **gpu_profile)
-    for us, count in ((waits_us, 2451), (23000000, 2875), (20000000, 2375), (20000000, 2625)):
-        valid = prefix + [gpu_prefix + f"{us},{count},0,0,1"] + suffix
-        assert report(capture(valid), **gpu_profile)
+reject(gpu_run, wifi_main_meter=True, **gpu_profile)
+reject(main_run, wifi_gpu_meter=True, **main_profile)
+for run, profile, marker, other, values, invalid in (
+        (gpu_run, gpu_profile, "gpu_meter", main_run, "0,0,1", ("1,1,0", "0,1", "0,0,1,2", "00,0,1", "0,-1,1")),
+        (main_run, main_profile, "main_meter", gpu_run, "1,0,2,0",
+         ("0,1,1,1", "1,1,0,1", "1,0,2", "1,0,2,0,1", "1,00,2,0", "1,0,2,-1"))):
+    reject(domains_run, **profile)
+    reject(run, **domains_profile)
+    reject(run, wifi_domains=True, **profile)
+    reject(other, **profile)
+    key = f"PM: shiba-dpm: {marker}="
+    rows = [(i, line) for i, line in enumerate(run) if line.startswith(key)]
+    for n, (i, line) in enumerate(rows):
+        prefix, suffix = run[:i], run[i + 1:]
+        for wrong in ([], [line, line], [line, PRIVATE], [other[i]], [line, other[i]]):
+            reject(prefix + wrong + suffix, **profile)
+        reject(prefix[:-1] + [line, prefix[-1]] + suffix, **profile)
+        # A plausible 125 Hz count cannot rescue a window shorter than the three waits.
+        waits_us = 205075 + 204050 + 19200000 + n
+        for bad in (f"{waits_us - 1},2451", "16999999,2125", "23000001,2875", "20000001,2375",
+                    "19999999,2625", "20000000,0", "20000000,02500"):
+            reject(prefix + [key + bad + "," + values] + suffix, **profile)
+        for bad in (*invalid, values + " "):
+            reject(prefix + [key + "20000000,2500," + bad] + suffix, **profile)
+        parts = values.split(",")
+        for j in range(len(parts)):
+            overflow = ",".join(parts[:j] + [str(2**41)] + parts[j + 1:])
+            reject(prefix + [key + "20000000,2500," + overflow] + suffix, **profile)
+        for us, count in ((waits_us, 2451), (23000000, 2875), (20000000, 2375), (20000000, 2625)):
+            valid = prefix + [key + f"{us},{count},{values}"] + suffix
+            assert report(capture(valid), **profile)
 # Cycle 1 lasts exactly 19.2 s. Cycle 2 is one microsecond longer.
 # Check both sides of the limits without rounding away that difference.
 for counts in ([0] * 9, [4993] + [0] * 8, [4800] * 9, [4800] * 8 + [4801]):
@@ -1245,6 +1263,7 @@ with tempfile.TemporaryDirectory() as tmp:
     tickless_args = ["--wifi-tickless", *meter_long_args[1:]]
     domains_args = ["--wifi-domains", *meter_long_args[1:]]
     gpu_args = ["--wifi-gpu-meter", *meter_long_args[1:]]
+    main_args = ["--wifi-main-meter", *meter_long_args[1:]]
     periodic_args = ["--wifi-periodic", *meter_long_args[1:]]
     usb_power_path = Path(tmp) / "unplugged-power.json"
     usb_power_path.write_text(json.dumps(usb_power_report))
@@ -1288,6 +1307,15 @@ with tempfile.TemporaryDirectory() as tmp:
             (capture(gpu_run), domains_args, None),
             (capture(domains_run), gpu_args, None),
             (capture([s.replace("gpu_meter=", "gpu_meter=" + PRIVATE) for s in gpu_run]), gpu_args, None),
+            (capture(main_run), main_args, main_good),
+            (capture(main_run), ["--wifi-main-meter"], None),
+            (capture(main_run), [*main_args, "--wifi-domains"], None),
+            (capture(main_run), [*main_args, "--wifi-gpu-meter"], None),
+            (capture(main_run), gpu_args, None),
+            (capture(gpu_run), main_args, None),
+            (capture(main_run), domains_args, None),
+            (capture(domains_run), main_args, None),
+            (capture([s.replace("main_meter=", "main_meter=" + PRIVATE) for s in main_run]), main_args, None),
             (capture(periodic_run), periodic_args, periodic_good),
             (capture(tickless_run), periodic_args, None),
             (capture(periodic_run), tickless_args, None),

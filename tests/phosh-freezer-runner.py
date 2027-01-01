@@ -35,9 +35,9 @@ METER_CONFIG = ("SHIBA_PHOSH_METER_TEST", "SHIBA_MAX77759_AUTO", "SHIBA_MAX77759
 TICK_CONFIG = ("SHIBA_PHOSH_TICK_TEST", "NO_HZ_IDLE", "NO_HZ_COMMON", "TICK_ONESHOT")
 DOMAIN_CONFIG = "SHIBA_PHOSH_DOMAIN_TEST"
 DOMAIN_REPORT = "PM: shiba-dpm: domains=00,01,0f,80,ff\n"
-GPU_CONFIG = "SHIBA_PHOSH_GPU_METER_TEST"
-GPU_PREFIX = "PM: shiba-dpm: gpu_meter="
-GPU_REPORT = GPU_PREFIX + "20000000,2500,0,0,1\n"
+RAIL_CONFIG = {"gpu": "SHIBA_PHOSH_GPU_METER_TEST", "main": "SHIBA_PHOSH_MAIN_METER_TEST"}
+RAIL_REPORT = {"gpu": "PM: shiba-dpm: gpu_meter=20000000,2500,0,0,1\n",
+               "main": "PM: shiba-dpm: main_meter=20000000,2500,1,0,2,0\n"}
 SCSI_REPORT = "shiba-ufs: scsi bus suspended=7 resumed=7 disks=4 unbound=2 host=1\n"
 PREPARED = "PM: shiba-dpm: prepared=440 completed=440 prepare_calls=11 complete_calls=9\n"
 METER_BEFORE = "shiba-meter: phase=before current_ua=-123456 avg_ua=-100000 voltage_uv=4012000 elapsed_us=1234\n"
@@ -352,14 +352,14 @@ def tick_report(tickless, counts=None):
     return f"PM: shiba-dpm: tickless={int(tickless)} arch_timer_irqs=" + ",".join(map(str, counts)) + "\n"
 
 
-def long_reports(tickless, domains, gpu_meter):
-    rails = SCSI_REPORT + GPU_REPORT + PREPARED if gpu_meter else ""
+def long_reports(tickless, domains, rail_meter):
+    rails = SCSI_REPORT + RAIL_REPORT[rail_meter] + PREPARED if rail_meter else ""
     return (tick_report(tickless) + (DOMAIN_REPORT if domains else "") + WIFI_REPORT + rails +
             METER_RESUME + METER_TAIL + PRE_THAW)
 
 
 def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=False, tickless=None,
-                domains=False, gpu_meter=False):
+                domains=False, rail_meter=None):
     """Model completed earlier invocations on the same boot, each followed by a restart."""
     log = []
     for n in range(1, number):
@@ -387,7 +387,7 @@ def prior_wakes(number, power, mode, callbacks=False, meter=False, meter_long=Fa
     if callbacks:
         timer, report = (METER_TIMER, METER_REPORT) if meter else (WIFI_TIMER, WIFI_REPORT)
         if meter_long:
-            report = long_reports(tickless, domains, gpu_meter)
+            report = long_reports(tickless, domains, rail_meter)
         return "".join(timer + WIFI_IDLE + line + "\n" + report
                        if line.startswith("PM: shiba-dpm: power_irq=") else line + "\n" for line in log)
     return "".join(line + "\n" for line in log)
@@ -397,7 +397,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
          callbacks_idle=False, irq_timer=False, idle_loop=False, power_wake=False, idle_cycles=False, thaw_pcie=False,
          thaw_wifi=False, wifi_resume=False, wifi_resume_power=False, wifi_cycle=None, prior_power=False,
          observe_reload=False, remaining=50, after=50, endurance=False, unplugged=False, meter=False, wait_us=None,
-         override=None, meter_long=False, tickless=None, domains=False, gpu_meter=False):
+         override=None, meter_long=False, tickless=None, domains=False, rail_meter=None):
     wifi_resume = wifi_resume or wifi_resume_power or wifi_cycle is not None
     thaw_pcie = thaw_pcie or thaw_wifi
     idle_cycles = idle_cycles or thaw_pcie or wifi_resume
@@ -577,7 +577,8 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
         cmd += " shiba.phosh_wifi_unplugged=1"
     if meter_long:
         config.append("SHIBA_PHOSH_METER_LONG_TEST")
-    for enabled, name in ((domains, DOMAIN_CONFIG), (gpu_meter, GPU_CONFIG)):
+    for enabled, name in ((domains, DOMAIN_CONFIG), (rail_meter == "gpu", RAIL_CONFIG["gpu"]),
+                          (rail_meter == "main", RAIL_CONFIG["main"])):
         if enabled and mode != "missing-" + name:
             config.append(name)
         if mode == "duplicate-" + name:
@@ -643,7 +644,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files["timer"] = METER_TIMER if meter else WIFI_TIMER
             files["reports"] = METER_REPORT if meter else WIFI_REPORT
             if meter_long:
-                files["reports"] = long_reports(tickless, domains, gpu_meter)
+                files["reports"] = long_reports(tickless, domains, rail_meter)
     files[port / "driver_override"] = "(null)\n"
     files[port / "waiting_for_supplier"] = "0\n"
     if wifi_resume:
@@ -724,7 +725,7 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
             files.setdefault("kernel-log", "PM: unrelated message\n")
             if wifi_cycle:
                 files["kernel-log"] += prior_wakes(wifi_cycle, prior_power, mode, callbacks, meter,
-                                                   meter_long, tickless, domains, gpu_meter)
+                                                   meter_long, tickless, domains, rail_meter)
             if mode == "stale-report":
                 files["kernel-log"] += "PM: shiba-dpm: power_irq=34 entered=1 fallback=0 returned_us=3500000 masked=13\n"
         if mode == "stale-msi":
@@ -783,8 +784,11 @@ def test(mode, root, *, scsi=False, prepare=False, devpm=False, late=False, noir
                     args[0] = "--wifi-ticks"
                 if (domains and mode != "ticks-on-domains") or mode == "domains-on-ticks":
                     args[0] = "--wifi-domains"
-                if (gpu_meter and mode != "domains-on-gpu") or mode == "gpu-on-domains":
-                    args[0] = "--wifi-gpu-meter"
+                if rail_meter and mode != "domains-on-meter":
+                    args[0] = f"--wifi-{rail_meter}-meter"
+                for source in RAIL_CONFIG:
+                    if mode in (source + "-on-domains", source + "-on-meter"):
+                        args[0] = f"--wifi-{source}-meter"
             if wifi_resume_power or mode == "unplugged-power":
                 args[0] += "-power"
             if mode == "plain-on-combined":
@@ -1243,47 +1247,52 @@ for wrong in (ticks, ticks + DOMAIN_REPORT * 2, DOMAIN_REPORT + ticks, ticks + "
     with tempfile.TemporaryDirectory() as tmp:
         test("bad-history", Path(tmp), wifi_cycle=3,
              override={"kernel-log": history.replace(ticks + DOMAIN_REPORT, wrong, 1)}, **domain_profile)
-gpu_profile = dict(domain_profile, gpu_meter=True)
-for n in (1, 2, 3):
-    with tempfile.TemporaryDirectory() as tmp:
-        test("success", Path(tmp), wifi_cycle=n, **gpu_profile)
-for mode in ("missing-" + GPU_CONFIG, "duplicate-" + GPU_CONFIG, "module-" + GPU_CONFIG, "domains-on-gpu",
-             "missing-" + DOMAIN_CONFIG, "mixed-nohz", "unplugged-power", "invalid-number-4"):
-    with tempfile.TemporaryDirectory() as tmp:
-        test(mode, Path(tmp), wifi_cycle=1, **gpu_profile)
-with tempfile.TemporaryDirectory() as tmp:
-    test("gpu-on-domains", Path(tmp), wifi_cycle=1, **domain_profile)
-gpu_reports = long_reports(tickless=True, domains=True, gpu_meter=True)
-gpu_history = prior_wakes(3, False, "", callbacks=True, meter=True, meter_long=True,
-                          tickless=True, domains=True, gpu_meter=True)
-with tempfile.TemporaryDirectory() as tmp:
-    test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": gpu_reports}, **domain_profile)
-for broken in ("PM: shiba-dpm: prepared=440\n", PREPARED.replace("completed=440", "completed=441"),
-               PREPARED.replace(" complete_calls=9", ""), PREPARED.replace("prepare_calls=11", "prepare_calls=441")):
-    with tempfile.TemporaryDirectory() as tmp:
-        test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": gpu_reports.replace(PREPARED, broken)},
-             **gpu_profile)
-    with tempfile.TemporaryDirectory() as tmp:
-        test("bad-history", Path(tmp), wifi_cycle=3, override={"kernel-log": gpu_history.replace(PREPARED, broken, 1)},
-             **gpu_profile)
 waits_us = 201050 + 204050 + 19100000
-for us, count in ((waits_us, 2438), (23000000, 2875), (20000000, 2375), (20000000, 2625)):
+for source, other in (("gpu", "main"), ("main", "gpu")):
+    profile = dict(domain_profile, rail_meter=source)
+    for n in (1, 2, 3):
+        with tempfile.TemporaryDirectory() as tmp:
+            test("success", Path(tmp), wifi_cycle=n, **profile)
+    name = RAIL_CONFIG[source]
+    for mode in ("missing-" + name, "duplicate-" + name, "module-" + name, "domains-on-meter",
+                 "duplicate-" + RAIL_CONFIG[other], other + "-on-meter", "missing-" + DOMAIN_CONFIG,
+                 "mixed-nohz", "unplugged-power", "invalid-number-4"):
+        with tempfile.TemporaryDirectory() as tmp:
+            test(mode, Path(tmp), wifi_cycle=1, **profile)
     with tempfile.TemporaryDirectory() as tmp:
-        edge = GPU_PREFIX + f"{us},{count},{2**41 - 1},1,1\n"
-        test("success", Path(tmp), wifi_cycle=1, override={"reports": gpu_reports.replace(GPU_REPORT, edge)},
-             **gpu_profile)
-bad_gpu = (f"{waits_us - 1},2438,0,0,1", "16999999,2125,0,0,1", "23000001,2875,0,0,1",
-           "20000001,2375,0,0,1", "19999999,2625,0,0,1",
-           "20000000,02500,0,0,1", "20000000,2500,1,1,0", "20000000,2500,0,-1,1", "20000000,2500,0,0,1 ",
-           "20000000,2500,0,0,1,2", f"20000000,2500,{2**41},0,1", f"20000000,2500,0,{2**41},1",
-           f"20000000,2500,0,0,{2**41}")
-for wrong in ("", GPU_REPORT * 2, GPU_REPORT + "other\n", *(GPU_PREFIX + bad + "\n" for bad in bad_gpu)):
+        test(source + "-on-domains", Path(tmp), wifi_cycle=1, **domain_profile)
+    reports = long_reports(tickless=True, domains=True, rail_meter=source)
+    history = prior_wakes(3, False, "", callbacks=True, meter=True, meter_long=True,
+                          tickless=True, domains=True, rail_meter=source)
     with tempfile.TemporaryDirectory() as tmp:
-        test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": gpu_reports.replace(GPU_REPORT, wrong)},
-             **gpu_profile)
-    with tempfile.TemporaryDirectory() as tmp:
-        test("bad-history", Path(tmp), wifi_cycle=3, override={"kernel-log": gpu_history.replace(GPU_REPORT, wrong, 1)},
-             **gpu_profile)
+        test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": reports}, **domain_profile)
+    marker = RAIL_REPORT[source]
+    prefix = f"PM: shiba-dpm: {source}_meter="
+    values = "0,0,1" if source == "gpu" else "1,0,2,0"
+    edge_values = f"{2**41 - 1},1,1" + (",0" if source == "main" else "")
+    for us, count in ((waits_us, 2438), (23000000, 2875), (20000000, 2375), (20000000, 2625)):
+        with tempfile.TemporaryDirectory() as tmp:
+            edge = prefix + f"{us},{count},{edge_values}\n"
+            test("success", Path(tmp), wifi_cycle=1, override={"reports": reports.replace(marker, edge)}, **profile)
+    bad_sums = ["1,1,0", "0,-1,1", "0,0,1 ", "0,0,1,2"] if source == "gpu" else [
+        "0,1,2,3", "1,2,0,4", "1,0,1,-1", "1,0,1,0 ", "1,0,1", "1,0,1,0,0"]
+    digits = values.split(",")
+    for i in range(len(digits)):
+        bad_sums.append(",".join(digits[:i] + [str(2**41)] + digits[i + 1:]))
+    wrong = ["", marker * 2, marker + "other\n", RAIL_REPORT[other], marker + RAIL_REPORT[other]]
+    wrong.extend(prefix + f"20000000,2500,{bad}\n" for bad in bad_sums)
+    wrong.extend(prefix + f"{bad},{values}\n" for bad in (
+        f"{waits_us - 1},2438", "16999999,2125", "23000001,2875", "20000001,2375",
+        "19999999,2625", "20000000,02500"))
+    corrupt = [(marker, bad) for bad in wrong]
+    corrupt.extend((PREPARED, bad) for bad in (
+        "PM: shiba-dpm: prepared=440\n", PREPARED.replace("completed=440", "completed=441"),
+        PREPARED.replace(" complete_calls=9", ""), PREPARED.replace("prepare_calls=11", "prepare_calls=441")))
+    for old, bad in corrupt:
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-callbacks", Path(tmp), wifi_cycle=2, override={"reports": reports.replace(old, bad)}, **profile)
+        with tempfile.TemporaryDirectory() as tmp:
+            test("bad-history", Path(tmp), wifi_cycle=3, override={"kernel-log": history.replace(old, bad, 1)}, **profile)
 for n, post, left in ((1, 60, 59), (2, 37, 36), (3, 36, 55)):
     with tempfile.TemporaryDirectory() as tmp:
         test("success", Path(tmp), wifi_cycle=n, after=post, remaining=left, **long_profile)

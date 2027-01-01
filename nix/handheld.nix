@@ -465,6 +465,21 @@ rec {
       diff -u before-gpu-meter.enabled gpu-meter.enabled
     '';
   });
+  # Reuse the meter implementation, selecting just the S2MPG14 channels.
+  stablePhoshWifiMainMeterKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-main-meter";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > before-main-meter.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-gpu-meter.patch}
+      mv drivers/soc/samsung/shiba-gpu-meter.c drivers/soc/samsung/shiba-rail-meter.c
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-main-meter.patch}
+      bash scripts/config --enable SHIBA_PHOSH_MAIN_METER_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=y > main-meter.enabled
+      diff -u before-main-meter.enabled main-meter.enabled
+    '';
+  });
   # A separate opt-in image leaves the short radio profile at three wakes.
   stablePhoshWifiEnduranceKernel = stablePhoshWifiCyclesKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-endurance";

@@ -12,7 +12,8 @@ import tempfile
 
 tick_pair = ("--phosh-wifi-tickless", "--phosh-wifi-periodic")
 gpu_meter_trial = "--phosh-wifi-gpu-meter"
-domain_trials = ("--phosh-wifi-domains", gpu_meter_trial)
+main_meter_trial = "--phosh-wifi-main-meter"
+domain_trials = ("--phosh-wifi-domains", gpu_meter_trial, main_meter_trial)
 tick_trials = (*tick_pair, *domain_trials)
 long_trials = ("--phosh-wifi-meter-long", *tick_trials)
 meter_trials = ("--phosh-wifi-meter", *long_trials)
@@ -40,6 +41,7 @@ phosh_wifi_meter_long = mode in long_trials
 phosh_wifi_tick = mode in tick_trials
 phosh_wifi_domains = mode in domain_trials
 phosh_wifi_gpu_meter = mode == gpu_meter_trial
+phosh_wifi_main_meter = mode == main_meter_trial
 phosh_wifi_unplugged = mode in ("--phosh-wifi-unplugged", "--phosh-wifi-callbacks-unplugged") or phosh_wifi_meter
 extended_log = phosh_wifi_endurance or phosh_wifi_unplugged
 phosh_wifi_cycles = mode in ("--phosh-wifi-cycles", "--phosh-wifi-callbacks") or extended_log
@@ -248,6 +250,7 @@ with tempfile.TemporaryDirectory() as tmp:
         tick = b"shiba-dpm: tickless=%u arch_timer_irqs="
         domains = b"shiba-dpm: domains=%02x,%02x,%02x,%02x,%02x\n"
         gpu_meter = b"shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n"
+        main_meter = b"shiba-dpm: main_meter=%llu,%u,%llu,%llu,%llu,%llu\n"
 
         def reject_substitution(other, other_config, change_callbacks):
             # Replacing the external config, even together with its callback
@@ -266,6 +269,8 @@ with tempfile.TemporaryDirectory() as tmp:
                  "Unexpected Phosh domain observation"),
                 ((other == gpu_meter_trial) != phosh_wifi_gpu_meter, gpu_meter, phosh_wifi_gpu_meter,
                  "Unexpected Phosh GPU meter observation"),
+                ((other == main_meter_trial) != phosh_wifi_main_meter, main_meter, phosh_wifi_main_meter,
+                 "Unexpected Phosh main meter observation"),
                 (change_callbacks, callbacks, phosh_callbacks, "Unexpected Phosh noirq callback observation"),
             )
             for changed, marker, present, error in changes:
@@ -304,6 +309,7 @@ with tempfile.TemporaryDirectory() as tmp:
                              "CONFIG_NO_HZ_COMMON=y\n", "CONFIG_NO_HZ_IDLE=y\n")
             domain_setting = "CONFIG_SHIBA_PHOSH_DOMAIN_TEST=y\n"
             gpu_meter_setting = "CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y\n"
+            main_meter_setting = "CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=y\n"
             periodic = "CONFIG_HZ_PERIODIC=y\n"
             resume_config = config
             required_options = (phosh_wifi_cycles, phosh_wifi_endurance, phosh_wifi_unplugged, phosh_callbacks)
@@ -315,8 +321,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 required_options += (True,) * len(meter_settings) + (phosh_wifi_meter_long,)
                 settings += meter_settings + (long_setting,)
             if phosh_wifi_tick:
-                required_options += (True,) * len(tick_settings) + (phosh_wifi_domains, phosh_wifi_gpu_meter)
-                settings += tick_settings + (domain_setting, gpu_meter_setting)
+                required_options += (True,) * len(tick_settings)
+                required_options += (phosh_wifi_domains, phosh_wifi_gpu_meter, phosh_wifi_main_meter)
+                settings += tick_settings + (domain_setting, gpu_meter_setting, main_meter_setting)
                 hz = "CONFIG_HZ=250\n"
                 assert config.count(hz) == 1 and periodic not in config
                 for wrong in ("", hz * 2, "CONFIG_HZ=100\n", hz + periodic, hz + "CONFIG_NO_HZ_FULL=y\n"):
@@ -342,7 +349,7 @@ with tempfile.TemporaryDirectory() as tmp:
             domain_meter = tick_meter + (domain_setting,)
             alternatives = ((), (settings[0],), settings[:2], (settings[0], settings[2]),
                             (settings[0], settings[3]), unplugged_callbacks, metered, long_meter, tick_meter, tick_meter,
-                            domain_meter, domain_meter + (gpu_meter_setting,))
+                            domain_meter, domain_meter + (gpu_meter_setting,), domain_meter + (main_meter_setting,))
             for options, other in zip(alternatives, wifi_trials, strict=True):
                 if other != profile_name and not (profile_name in tick_pair and other in tick_pair):
                     extended = settings[1] in options or settings[2] in options
@@ -629,9 +636,9 @@ with tempfile.TemporaryDirectory() as tmp:
                     if phosh_wifi_tick:
                         options.extend(("SHIBA_PHOSH_TICK_TEST", "TICK_ONESHOT", "NO_HZ_COMMON", "NO_HZ_IDLE"))
                     if phosh_wifi_domains:
-                        options.append("SHIBA_PHOSH_DOMAIN_TEST")
-                    if phosh_wifi_gpu_meter:
-                        options.append("SHIBA_PHOSH_GPU_METER_TEST")
+                        # Both duplicate and mixed meter selections must fail.
+                        options.extend(("SHIBA_PHOSH_DOMAIN_TEST", "SHIBA_PHOSH_GPU_METER_TEST",
+                                        "SHIBA_PHOSH_MAIN_METER_TEST"))
                     for option in options:
                         (altered / "config").write_text(config + f"CONFIG_{option}=y\n")
                         pack(dest, "Unexpected v4 settings", kernel=altered)
@@ -819,7 +826,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     (pre_thaw, phosh_wifi_meter_long, "Unexpected Phosh pre-thaw watchdog observation"),
                     (tick, phosh_wifi_tick, "Unexpected Phosh tick observation"),
                     (domains, phosh_wifi_domains, "Unexpected Phosh domain observation"),
-                    (gpu_meter, phosh_wifi_gpu_meter, "Unexpected Phosh GPU meter observation")):
+                    (gpu_meter, phosh_wifi_gpu_meter, "Unexpected Phosh GPU meter observation"),
+                    (main_meter, phosh_wifi_main_meter, "Unexpected Phosh main meter observation")):
                 markers.append((marker, error))
                 if required:
                     image = (kernel / "Image").read_bytes() + marker
@@ -829,7 +837,9 @@ with tempfile.TemporaryDirectory() as tmp:
             for marker, wrong, required, error in (
                     (domains, domains.replace(b"%02x", b"%02u"), phosh_wifi_domains, "Unexpected Phosh domain observation"),
                     (gpu_meter, gpu_meter.replace(b"%llu", b"%lld"), phosh_wifi_gpu_meter,
-                     "Unexpected Phosh GPU meter observation")):
+                     "Unexpected Phosh GPU meter observation"),
+                    (main_meter, main_meter.replace(b"%llu", b"%lld"), phosh_wifi_main_meter,
+                     "Unexpected Phosh main meter observation")):
                 if required:
                     image = (kernel / "Image").read_bytes().replace(marker, wrong)
                     (altered / "Image").write_bytes(image)
@@ -936,6 +946,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         (phosh_wifi_tick and marker == tick) or
                         (phosh_wifi_domains and marker == domains) or
                         (phosh_wifi_gpu_meter and marker == gpu_meter) or
+                        (phosh_wifi_main_meter and marker == main_meter) or
                         (phosh_irq_timer and marker == timer) or
                         (phosh_idle_loop and marker == idle) or
                         (phosh_power_wake and marker == power) or
