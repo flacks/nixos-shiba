@@ -244,6 +244,10 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   VDD_INT averaged 120.5 mW, the two little CPU rails 100.0 mW
   combined and the memory interface 40.4 mW. These four rails alone
   exceeded the power budget for 29 mA at the observed battery voltage.
+  [Clock samples](docs/phosh.md#memory-and-interconnect-clocks-across-idle)
+  showed memory at its lowest listed rate of 421 MHz at all 15
+  checkpoints. Three interconnect paths kept the same configuration.
+  The fourth had a stable source at just one checkpoint.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

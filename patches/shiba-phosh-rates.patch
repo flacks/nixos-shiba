@@ -1,0 +1,319 @@
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -2803,0 +2804,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	shiba_rate_mark(SHIBA_RATE_ENTRY);
++#endif
+@@ -2812,0 +2816,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	shiba_rate_mark(SHIBA_RATE_EXIT);
++#endif
+@@ -2973,0 +2980,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	shiba_rate_mark(SHIBA_RATE_BEFORE);
++#endif
+@@ -2993,0 +3003,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	shiba_rate_mark(SHIBA_RATE_AFTER);
++#endif
+--- a/drivers/clk/samsung/clk-shiba-peric1.c
++++ b/drivers/clk/samsung/clk-shiba-peric1.c
+@@ -12,0 +13,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -528,0 +532,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	shiba_rate_top(dev, cmu->top);
++#endif
+--- a/drivers/firmware/samsung/exynos-acpm.c
++++ b/drivers/firmware/samsung/exynos-acpm.c
+@@ -31,0 +32,3 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++#include <linux/soc/samsung/shiba-noirq.h>
++#endif
+@@ -1346,0 +1350,5 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++	if (res.start == 0x15700000 && size == 0x58000 && initdata_base == 0xa000 &&
++	    of_device_is_compatible(dev->of_node, "google,gs-acpm-ipc"))
++		shiba_rate_sram(dev, acpm->sram_base);
++#endif
+--- a/drivers/soc/samsung/Kconfig
++++ b/drivers/soc/samsung/Kconfig
+@@ -539,0 +540,12 @@
++config SHIBA_PHOSH_RATE_TEST
++	bool "Observe Shiba memory and interconnect clocks during tickless idle"
++	depends on SHIBA_PHOSH_DOMAIN_TEST
++	depends on !SHIBA_PHOSH_GPU_METER_TEST && !SHIBA_PHOSH_MAIN_METER_TEST
++	depends on SHIBA_PERIC1_INHERITED_CLOCKS=y && EXYNOS_ACPM_PROTOCOL=y
++	help
++	  Add read-only CMU_TOP and firmware memory frequency snapshots
++	  to the five domain checkpoints on a temporary Shiba USB boot.
++	  Do not change clocks, poll for a transition or send a message.
++	  Read the bounded history from shiba_rate_samples on the TOP
++	  device. Leave disabled on installed images.
++
+--- a/drivers/soc/samsung/Makefile
++++ b/drivers/soc/samsung/Makefile
+@@ -31,0 +32 @@
++obj-$(CONFIG_SHIBA_PHOSH_RATE_TEST) += shiba-rate-snapshot.o
+--- a/include/linux/soc/samsung/shiba-noirq.h
++++ b/include/linux/soc/samsung/shiba-noirq.h
+@@ -22,0 +23,15 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++struct device;
++enum shiba_rate_phase {
++	SHIBA_RATE_BEFORE,
++	SHIBA_RATE_ENTRY,
++	SHIBA_RATE_TIMER,
++	SHIBA_RATE_EXIT,
++	SHIBA_RATE_AFTER,
++	SHIBA_RATE_PHASES,
++};
++
++void shiba_rate_mark(enum shiba_rate_phase phase);
++void shiba_rate_top(struct device *dev, void __iomem *base);
++void shiba_rate_sram(struct device *dev, void __iomem *base);
++#endif
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -207 +207 @@
+-	if (probe->domains)
++	if (probe->domains) {
+@@ -208,0 +209,4 @@
++#ifdef CONFIG_SHIBA_PHOSH_RATE_TEST
++		shiba_rate_mark(SHIBA_RATE_TIMER);
++#endif
++	}
+--- /dev/null
++++ b/drivers/soc/samsung/shiba-rate-snapshot.c
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Passive observations on Shiba. Both mappings belong to existing drivers. */
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/soc/samsung/shiba-noirq.h>
++#include <linux/spinlock.h>
++
++#define RATE_HISTORY	(3 * SHIBA_RATE_PHASES)
++#define FVP_MIF		0x2d1c8
++
++struct shiba_rates {
++	u32 pll[4], aux[4], noc[8];
++	u32 mif, stamp_lo, stamp_hi;
++	u32 changed, busy;
++};
++
++static DEFINE_RAW_SPINLOCK(rate_lock);
++static void __iomem *top_base;
++static void __iomem *sram_base;
++static struct shiba_rates history[RATE_HISTORY];
++static unsigned int recorded;
++static bool failed;
++
++/*
++ * Check the Shiba FVP directory against the observed layout. No addresses
++ * from firmware are dereferenced. Only the first histogram describes MIF.
++ */
++static bool shiba_fvp_present(void __iomem *base)
++{
++	return readl(base + 0xa000) == 0x8e00 && readl(base + 0xa004) == 8 &&
++	       readl(base + 0x8e60) == 2 && readl(base + 0x8e6c) == 0x2bbb0 &&
++	       readl(base + 0x8e80) == 1 && readl(base + 0x8e88) == 1 &&
++	       readl(base + 0x8e8c) == 0x8b44 && readl(base + 0x8b44) == 0x707666 &&
++	       readl(base + 0x2bbf0) == 1 && readl(base + 0x2bbf4) == 0x27b7c &&
++	       readl(base + 0x27b7c) == 2496 && readl(base + 0x27b80) == FVP_MIF &&
++	       !readl(base + 0x27b84) && readl(base + 0x27b88) == 0x5f505646 &&
++	       readl(base + 0x27b8c) == 0x54415453 && readl(base + 0x27b90) == 0x53;
++}
++
++/* Use only a current frequency in the known set and in the live table. */
++static bool shiba_mif_bin(void __iomem *base, u32 khz)
++{
++	static const u32 bins[] = {
++		3744000, 3172000, 2730000, 2288000, 2028000, 1716000, 1539000,
++		1352000, 1014000, 845000, 676000, 546000, 421000,
++	};
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(bins); i++)
++		if (bins[i] == khz)
++			break;
++	if (i == ARRAY_SIZE(bins))
++		return false;
++	for (i = 0; i < 20; i++) {
++		u32 bin = readl(base + FVP_MIF + 328 + 4 * i);
++
++		if (!bin)
++			break;
++		if (bin == khz)
++			return true;
++	}
++	return false;
++}
++
++static void shiba_rate_read(struct shiba_rates *s)
++{
++	unsigned int i;
++
++	/* SHARED0..3, then mux and divider pairs for NOCL1A, 1B, 2AA, 2AB. */
++	for (i = 0; i < 4; i++) {
++		s->pll[i] = readl(top_base + 0x14c + 0x40 * i);
++		s->aux[i] = readl(top_base + 0x160 + 0x40 * i);
++		s->noc[2 * i] = readl(top_base + 0x10dc + 4 * i);
++		s->noc[2 * i + 1] = readl(top_base + 0x18d0 + 4 * i);
++	}
++	/* Zero denotes unavailable. Never trigger the firmware timer capture. */
++	s->mif = 0;
++	s->stamp_lo = 0;
++	s->stamp_hi = 0;
++	if (sram_base && shiba_fvp_present(sram_base)) {
++		u32 khz = readl(sram_base + FVP_MIF + 408);
++
++		if (shiba_mif_bin(sram_base, khz)) {
++			s->mif = khz;
++			s->stamp_lo = readl(sram_base + FVP_MIF + 320);
++			s->stamp_hi = readl(sram_base + FVP_MIF + 324);
++		}
++	}
++}
++
++/* Report only the failing fields of a rejected pair. */
++static void shiba_rate_pair(struct shiba_rates *s)
++{
++	struct shiba_rates second;
++	unsigned int i;
++
++	shiba_rate_read(s);
++	shiba_rate_read(&second);
++	s->changed = 0;
++	s->busy = 0;
++	for (i = 0; i < ARRAY_SIZE(s->pll); i++) {
++		if (s->pll[i] != second.pll[i])
++			s->changed |= BIT(i);
++		if (s->aux[i] != second.aux[i])
++			s->changed |= BIT(4 + i);
++	}
++	for (i = 0; i < ARRAY_SIZE(s->noc); i++) {
++		if (s->noc[i] != second.noc[i])
++			s->changed |= BIT(8 + i);
++		if ((s->noc[i] | second.noc[i]) & BIT(16))
++			s->busy |= BIT(i);
++	}
++	if (s->mif != second.mif)
++		s->changed |= BIT(16);
++	if (s->stamp_lo != second.stamp_lo || s->stamp_hi != second.stamp_hi)
++		s->changed |= BIT(17);
++}
++
++/* Also called by the wake timer. A failed observation must never veto wake. */
++void shiba_rate_mark(enum shiba_rate_phase phase)
++{
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&rate_lock, flags);
++	if (failed || !top_base || recorded >= RATE_HISTORY ||
++	    phase != recorded % SHIBA_RATE_PHASES)
++		failed = true;
++	else {
++		shiba_rate_pair(&history[recorded]);
++		recorded++;
++	}
++	raw_spin_unlock_irqrestore(&rate_lock, flags);
++}
++
++static int shiba_rate_emit(char *buf, int at, const char *tag, const struct shiba_rates *s)
++{
++	if (s->changed || s->busy)
++		return sysfs_emit_at(buf, at, "%s changed=%05x busy=%02x\n",
++				     tag, s->changed, s->busy);
++
++	return sysfs_emit_at(buf, at,
++			     "%s mif=%u stamp=%08x%08x pll=%08x,%08x,%08x,%08x aux=%08x,%08x,%08x,%08x noc=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
++			     tag, s->mif, s->stamp_hi, s->stamp_lo,
++			     s->pll[0], s->pll[1], s->pll[2], s->pll[3],
++			     s->aux[0], s->aux[1], s->aux[2], s->aux[3],
++			     s->noc[0], s->noc[1], s->noc[2], s->noc[3],
++			     s->noc[4], s->noc[5], s->noc[6], s->noc[7]);
++}
++
++static ssize_t shiba_rate_samples_show(struct device *dev,
++				       struct device_attribute *attr, char *buf)
++{
++	static const char * const tags[] = { "before", "entry", "timer", "exit", "after" };
++	struct shiba_rates live;
++	unsigned long flags;
++	unsigned int count;
++	int ret;
++
++	/* Published history entries are immutable. Format outside the lock. */
++	raw_spin_lock_irqsave(&rate_lock, flags);
++	count = recorded;
++	if (failed || !top_base) {
++		ret = failed ? -EIO : -ENODEV;
++		raw_spin_unlock_irqrestore(&rate_lock, flags);
++		return ret;
++	}
++	shiba_rate_pair(&live);
++	raw_spin_unlock_irqrestore(&rate_lock, flags);
++	if (live.changed || live.busy)
++		return -EAGAIN;
++	ret = shiba_rate_emit(buf, 0, "live", &live);
++	for (unsigned int i = 0; i < count; i++)
++		ret += shiba_rate_emit(buf, ret, tags[i % SHIBA_RATE_PHASES], &history[i]);
++	return ret;
++}
++static DEVICE_ATTR(shiba_rate_samples, 0400, shiba_rate_samples_show, NULL);
++
++static struct attribute *shiba_rate_attrs[] = {
++	&dev_attr_shiba_rate_samples.attr,
++	NULL
++};
++static const struct attribute_group shiba_rate_group = { .attrs = shiba_rate_attrs };
++
++static void shiba_rate_release(void *data)
++{
++	void __iomem **slot = data;
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&rate_lock, flags);
++	*slot = NULL;
++	if (recorded)
++		failed = true;
++	raw_spin_unlock_irqrestore(&rate_lock, flags);
++}
++
++static int shiba_rate_attach(struct device *dev, void __iomem *base, void __iomem **slot)
++{
++	unsigned long flags;
++
++	if (!base || !of_machine_is_compatible("google,ZUMA SHIBA"))
++		return -ENODEV;
++	raw_spin_lock_irqsave(&rate_lock, flags);
++	if (*slot) {
++		raw_spin_unlock_irqrestore(&rate_lock, flags);
++		return -EBUSY;
++	}
++	*slot = base;
++	raw_spin_unlock_irqrestore(&rate_lock, flags);
++	return devm_add_action_or_reset(dev, shiba_rate_release, slot);
++}
++
++void shiba_rate_top(struct device *dev, void __iomem *base)
++{
++	int ret = shiba_rate_attach(dev, base, &top_base);
++
++	if (!ret)
++		ret = devm_device_add_group(dev, &shiba_rate_group);
++	if (ret)
++		dev_warn(dev, "interconnect observation unavailable: %d\n", ret);
++}
++
++void shiba_rate_sram(struct device *dev, void __iomem *base)
++{
++	int ret = shiba_rate_attach(dev, base, &sram_base);
++
++	if (ret)
++		dev_warn(dev, "MIF observation unavailable: %d\n", ret);
++}

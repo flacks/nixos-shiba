@@ -3092,6 +3092,113 @@ after a forced reconnect. The transmit drop counter rose by one
 between transfers. All four error and drop counters stayed flat
 during each transfer. The final direct storage readback passed.
 
+#### Memory and interconnect clocks across idle
+
+Use `stablePhoshWifiRatesKernel` for a temporary USB boot. Choose
+`--phosh-wifi-rates` for the image test and packer and keep
+`--defer-wifi` on the packer. Follow the [power domain
+procedure](#power-domain-status-around-the-idle-wait) with the same
+`phosh-wifi-domains` worker and `--wifi-domains` replay. The clock
+profile adds no PMIC rail meter. It uses the existing TOP and ACPM
+SRAM mappings, leaves the PMIC-only channel policy in place and
+sends no clock requests.
+
+Collect the root-only `shiba_rate_samples` attribute under
+`/sys/bus/platform/devices/26040000.clock-controller/` before
+arming the test and again after USB returns. Keep both captures
+private. On the host, supply the files as follows.
+
+```bash
+python3 -IB tests/phosh-rates.py --awake "$before"
+python3 -IB tests/phosh-rates.py --cycles "$after"
+```
+
+The first line describes the live clocks. The second capture also
+contains three sets of five samples in domain checkpoint order.
+`before` precedes device suspend, `entry` precedes the long wait,
+`timer` runs after taking the timer interrupt, `exit` follows the wait
+and `after` follows device resume. A failed observation never prevents
+the timer wake.
+
+If paired reads disagree or a mux or divider is busy, the reader
+records that checkpoint's phase and two masks in place of the rates.
+In `changed`, bits 0–3 cover SHARED0–3 CON3, bits 4–7 cover CON8,
+bits 8–15 cover the four mux/divider pairs in order and bits 16 and
+17 cover the MIF rate and timestamp. In `busy`, bits 0–7 cover the
+same mux/divider pairs. The remaining checkpoints stay readable for
+diagnosis. The decoder rejects a capture containing any such record.
+An out-of-order checkpoint, overflow or loss of a mapping after
+recording starts invalidates the entire history.
+
+The first histogram in the [FVP directory](acpm-inventory.md) reports
+the memory interface (MIF) rate in kHz. The reader checks fixed
+directory fields and accepts a rate only if it appears in both the
+live table and the 13 known bins. It never follows a firmware-supplied
+pointer. This layout is specific to the tested firmware. Recheck it
+before testing another release. If MIF and its raw timestamp are
+zero throughout, pass `--noc-only` to decode just the interconnect.
+
+The four interconnect paths use [the 24.576 MHz
+reference](clocks.md), SHARED PLL settings and TOP mux and divider
+fields. By default the decoder rejects an unstable source on any
+selected path. If an enabled PLL has its stable bit clear, add
+`--partial` to both commands to mark affected rates as `null` and
+identify the source in `unstable_sources`. At least one stable path
+must remain in each sample. Busy muxes or dividers, unsupported
+parents, disabled PLLs and fractional settings still fail the check.
+The resulting rates describe the configuration at each sample.
+Gates, downstream muxes and transitions between samples remain
+unobserved. These readings cannot identify an INT operating point or
+establish continuous residency.
+
+The first run completed three wakes but lost its clock history to an
+undifferentiated I/O error. Its watchdog replay also rejected four
+comparisons in the first two cycles. The largest difference against
+boot time was 7.03 ms. Across the three frozen intervals, countdown
+deltas agreed with kernel log source timestamps within 0.65 ms.
+That suggests a difference between time bases. The cause of the
+lost history remains unknown. The repeat used the per-checkpoint
+error masks and kept the original three-tick watchdog limit.
+
+On the repeat all 15 paired samples passed. The three long waits
+lasted 18.348, 18.732 and 19.136 seconds. These samples cover the
+waits and their boundaries within a 781-second USB disconnection.
+The timer readings come from interrupt context after the CPU wakes.
+
+| Source | Reading | Checkpoints with a qualified rate |
+| --- | ---: | ---: |
+| MIF, firmware histogram | 421 MHz | 15 of 15 |
+| NOCL1A | 355.328 MHz | 15 of 15 |
+| NOCL1B | 464.896 MHz | 1 of 15, after the first resume |
+| NOCL2AA | 266.496 MHz | 15 of 15 |
+| NOCL2AB | 266.496 MHz | 15 of 15 |
+
+The MIF timestamp and all four TOP mux/divider pairs stayed the same.
+Only SHARED1's stable bit changed. Use `--partial` to reproduce the
+table. The other 14 NOCL1B readings remain unknown. Live samples
+before and after starting Wi-Fi, on USB return and after stopping the
+radio also had SHARED1's stable bit clear. Both reads of the 15 saved
+checkpoints matched byte for byte.
+
+MIF was already at the lowest listed rate in every snapshot. A
+request to lower MIF therefore has little support from these data.
+The [rail measurements](#power-on-the-memory-interface-interconnect-and-little-cpu-rails)
+came from another boot. Comparing interconnect configuration and
+CPU idle residency with a lower-power reference would help explain
+those readings.
+
+Each cycle completed PM for 712 devices, restored 430 noirq entries
+and 13 interrupts, and issued zero UFS commands while frozen. All
+eight sampled domains reported power throughout the checkpoints.
+The watchdog replay passed with 36, 35 and 35 seconds left at the
+last frozen check. Phosh and the keyboard survived. Wi-Fi regained
+IPv4 in 16.39, 16.39 and 16.42 seconds after thaw. It sent and
+received 395.8/406.0 Mbit/s after the last wake and 401.8/413.8 Mbit/s
+after a forced reconnect. One transmit drop appeared between the
+transfers. Error and drop counters stayed flat during each transfer.
+USB returned on the same boot with zero controller errors, and the
+final direct storage readback passed.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

@@ -452,6 +452,19 @@ rec {
       diff -u before-domains.enabled domains.enabled
     '';
   });
+  # Five passive observations per cycle, with no PMIC meter enabled.
+  stablePhoshWifiRatesKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-rates";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > before-rates.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-rates.patch}
+      bash scripts/config --enable SHIBA_PHOSH_RATE_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_RATE_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_RATE_TEST=y > rates.enabled
+      diff -u before-rates.enabled rates.enabled
+    '';
+  });
   # The meter consumes all channel accumulations. Keep it USB trial only.
   stablePhoshWifiGpuMeterKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-gpu-meter";

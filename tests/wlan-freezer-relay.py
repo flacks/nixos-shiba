@@ -43,6 +43,8 @@ GPU_METER_MARKER = b"shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n"
 GPU_METER_CONFIG = b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=y\n"
 MAIN_METER_MARKER = b"shiba-dpm: main_meter=%llu,%u,%llu,%llu,%llu,%llu\n"
 MAIN_METER_CONFIG = b"CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=y\n"
+RATES_MARKER = b"shiba_rate_samples\0"
+RATES_CONFIG = b"CONFIG_SHIBA_PHOSH_RATE_TEST=y\n"
 RETAINED = b"[  104.706330] " + RETAINED_MARKER
 WLUN = b"[  104.706342] " + WLUN_MARKER
 QUEUES = b"[  104.706352] " + QUEUE_MARKER
@@ -376,7 +378,8 @@ class FreezerRelay(unittest.TestCase):
                 self.assertEqual("rmdir /run/shiba-phosh-thawed" in script, name == "start")
 
     def individual_wakes(self, number, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                         meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False, main_meter=False):
+                         meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False, main_meter=False,
+                         rates=False):
         self.phosh_setup()
         config = self.config.read_bytes() + b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=y\n"
         flags = (self.root / "proc/cmdline").read_bytes().strip() + b" shiba.phosh_wifi_cycles=1"
@@ -407,6 +410,9 @@ class FreezerRelay(unittest.TestCase):
                 if main_meter:
                     image.write(MAIN_METER_MARKER)
                     config += MAIN_METER_CONFIG
+                if rates:
+                    image.write(RATES_MARKER)
+                    config += RATES_CONFIG
         if endurance:
             config += b"CONFIG_SHIBA_PHOSH_WIFI_ENDURANCE_TEST=y\nCONFIG_LOG_BUF_SHIFT=22\n"
             flags += b" shiba.phosh_wifi_endurance=1 log_buf_len=1024K"
@@ -441,11 +447,11 @@ class FreezerRelay(unittest.TestCase):
             self.assertEqual((self.root / "input").read_bytes(), wifi["activation_frames"](self.args) + profile)
 
     def standby(self, power=False, mode=None, *, callbacks=False, callback_power=False, endurance=False, unplugged=False,
-                meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False, main_meter=False):
+                meter=False, meter_long=False, nohz=None, domains=False, gpu_meter=False, main_meter=False, rates=False):
         cycles = 30 if endurance else 3
         options = dict(callbacks=callbacks, callback_power=callback_power, endurance=endurance, unplugged=unplugged,
                        meter=meter, meter_long=meter_long, nohz=nohz, domains=domains,
-                       gpu_meter=gpu_meter, main_meter=main_meter)
+                       gpu_meter=gpu_meter, main_meter=main_meter, rates=rates)
         self.individual_wakes(1, **options)
         self.args.round = None
         self.base.write("mode", mode or (b"power\n" if power else b"timer\n"))
@@ -666,6 +672,9 @@ class FreezerRelay(unittest.TestCase):
     def test_main_meter_profile(self):
         self.check_domain_profile("phosh-wifi-main-meter")
 
+    def test_rates_profile(self):
+        self.check_domain_profile("phosh-wifi-domains", rates=True)
+
     def test_mixed_meter_profile(self):
         self.individual_wakes(1, callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"on",
                               domains=True, gpu_meter=True, main_meter=True)
@@ -677,11 +686,11 @@ class FreezerRelay(unittest.TestCase):
             invoke.assert_not_called()
         self.get.assert_not_called()
 
-    def check_domain_profile(self, mode):
+    def check_domain_profile(self, mode, *, rates=False):
         gpu_meter = mode == "phosh-wifi-gpu-meter"
         main_meter = mode == "phosh-wifi-main-meter"
         self.standby(callbacks=True, unplugged=True, meter=True, meter_long=True, nohz=b"on", domains=True,
-                     gpu_meter=gpu_meter, main_meter=main_meter)
+                     gpu_meter=gpu_meter, main_meter=main_meter, rates=rates)
         self.check_unplugged_result()
         (self.folder / "ready").write_bytes(b"unplugged\n")
         for wrong in ("phosh-wifi-domains", "phosh-wifi-gpu-meter", "phosh-wifi-main-meter",
@@ -705,7 +714,7 @@ class FreezerRelay(unittest.TestCase):
             self.cycle("standby-result")
         self.record.write_bytes(self.rows)
         settings = self.config.read_bytes()
-        for invalid in (settings + DOMAIN_CONFIG, settings.replace(DOMAIN_CONFIG, b""),
+        for invalid in (settings + DOMAIN_CONFIG, settings + RATES_CONFIG, settings.replace(DOMAIN_CONFIG, b""),
                         settings.replace(DOMAIN_CONFIG, b"CONFIG_SHIBA_PHOSH_DOMAIN_TEST=m\n")):
             self.config.write_bytes(invalid)
             with self.assertRaises(ValueError):
@@ -715,14 +724,25 @@ class FreezerRelay(unittest.TestCase):
         good = image.read_bytes()
         for altered in (good + DOMAIN_MARKER, good.replace(DOMAIN_MARKER, b""), good.replace(TICK_MARKER, b""),
                         good.replace(b",%02x\n", b"\n"), good.replace(b",%02x\n", b",%02x,%02x\n"),
-                        good + GPU_METER_MARKER, good + MAIN_METER_MARKER):
+                        good + GPU_METER_MARKER, good + MAIN_METER_MARKER, good + RATES_MARKER):
             image.write_bytes(altered)
             with self.assertRaises(ValueError):
                 self.cycle("standby-result")
-        if gpu_meter or main_meter:
-            expected = GPU_METER_MARKER if gpu_meter else MAIN_METER_MARKER
-            setting = GPU_METER_CONFIG if gpu_meter else MAIN_METER_CONFIG
-            for marker in (b"", expected.replace(b"%u", b"%llu"), expected.replace(b",%llu\n", b"\n")):
+        if gpu_meter or main_meter or rates:
+            if rates:
+                expected, setting = RATES_MARKER, RATES_CONFIG
+                malformed = (expected[:-1] + b"s",)
+                for config, marker in ((GPU_METER_CONFIG, GPU_METER_MARKER), (MAIN_METER_CONFIG, MAIN_METER_MARKER)):
+                    self.config.write_bytes(settings + config)
+                    image.write_bytes(good + marker)
+                    with self.subTest(config=config), self.assertRaises(ValueError):
+                        self.cycle("standby-result")
+                self.config.write_bytes(settings)
+            else:
+                expected = GPU_METER_MARKER if gpu_meter else MAIN_METER_MARKER
+                setting = GPU_METER_CONFIG if gpu_meter else MAIN_METER_CONFIG
+                malformed = (expected.replace(b"%u", b"%llu"), expected.replace(b",%llu\n", b"\n"))
+            for marker in (b"", *malformed):
                 image.write_bytes(good.replace(expected, marker))
                 with self.subTest(marker=marker), self.assertRaises(ValueError):
                     self.cycle("standby-result")
