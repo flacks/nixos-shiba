@@ -926,7 +926,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
     gpu_meter = trial(b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=")
     main_meter = trial(b"CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=")
     rates = trial(b"CONFIG_SHIBA_PHOSH_RATE_TEST=")
-    if sum((gpu_meter, main_meter, rates)) > int(domains) or (domains and not ticks):
+    wfi = trial(b"CONFIG_SHIBA_PHOSH_WFI_TEST=")
+    if sum((gpu_meter, main_meter, rates, wfi)) > int(domains) or (domains and not ticks):
         raise ValueError
     if ticks:
         lines = config.splitlines()
@@ -1067,7 +1068,8 @@ def remote_action(boot, directory, binding, kernel, client, action, data, invoke
             (gpu_meter and b"shiba-dpm: gpu_meter=%llu,%u,%llu,%llu,%llu\n" not in image) or
             image.count(b"shiba-dpm: main_meter=") != int(main_meter) or
             (main_meter and b"shiba-dpm: main_meter=%llu,%u,%llu,%llu,%llu,%llu\n" not in image) or
-            image.count(b"shiba_rate_samples\0") != int(rates)):
+            image.count(b"shiba_rate_samples\0") != int(rates) or
+            image.count(b"shiba_wfi_samples\0") != int(wfi)):
         raise ValueError
     if action in REJOIN:
         markers = 0 if action in REJOIN_UNTRACED else 1

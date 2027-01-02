@@ -248,6 +248,9 @@ live on `nixos-root`. The installed kernel keeps system suspend disabled.
   showed memory at its lowest listed rate of 421 MHz at all 15
   checkpoints. Three interconnect paths kept the same configuration.
   The fourth had a stable source at just one checkpoint.
+  Across three [per-core WFI measurements](docs/phosh.md#per-core-time-in-the-wfi-path),
+  the nine CPUs spent 99.990% of their combined time in the
+  wait-for-interrupt path. Actual hardware sleep depth remains unknown.
   These trials stop Wi-Fi during sleep and keep storage powered.
   B still disables system suspend.
 - With A selected on the development USB image, [`shiba-boot --restart`](docs/handheld.md#button-free-restart-from-nixos)

@@ -3199,6 +3199,79 @@ transfers. Error and drop counters stayed flat during each transfer.
 USB returned on the same boot with zero controller errors, and the
 final direct storage readback passed.
 
+#### Per-core time in the WFI path
+
+The installed 7.3.11 profile has CPUIdle disabled. arm64 can still
+execute `wfi` when the scheduler has no work. A timer interrupt count
+gives no duration, and the scheduler can charge some interrupt work
+to idle. The USB-only `stablePhoshWifiWfiKernel` measures the time in
+the default arm64 wait-for-interrupt path on each of the nine CPUs.
+
+Use `--phosh-wifi-wfi` for the image test and the packer, with
+`--defer-wifi` on the packer. Follow the [power domain
+procedure](#power-domain-status-around-the-idle-wait) with
+`phosh-wifi-domains` and `--wifi-domains` for the station action
+and replay. This profile excludes both rail meters and the clock
+recorder. It leaves CPU hotplug, CPUIdle and system suspend disabled.
+
+Save a private copy of the root-only `/sys/power/shiba_wfi_samples`
+before arming the unplugged test, then another after USB returns.
+On the host, run both checks.
+
+```bash
+python3 -IB tests/phosh-wfi.py --awake "$before"
+python3 -IB tests/phosh-wfi.py --cycles "$after"
+```
+
+Each CPU keeps an entry count and a running total in 24.576 MHz
+architected counter ticks. The live rows include any wait already
+in progress. The three sets of wait rows cover only the long waits
+inside the PM test. Each row has its own elapsed time, time in the
+WFI path, number of new entries and active flags at the two boundaries.
+A core can spend a whole window in one earlier wait with zero new
+entries. The snapshots neither reset counters nor send interrupts to
+the other CPUs. A sequence counter protects each transition, with a
+bounded retry if it overlaps a read.
+
+The interval includes the synchronization barrier and measurement
+overhead. The core can return immediately from WFI. The counters
+cannot establish a particular hardware sleep state, power gating or
+battery savings. No new firmware power request is involved.
+
+The Pixel completed three timer wakes on battery. The waits below
+cover 56.66 seconds of a 330-second disconnection. The duration is
+the mean of the nine counter intervals. The final column sums time
+outside the WFI path across all nine CPUs.
+
+| Wait | Duration | Timer IRQs | New WFI entries | Time in WFI path | CPU time outside |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 18.575938 s | 238 | 260 | 99.9946% | 9.063 ms |
+| 2 | 19.087953 s | 240 | 261 | 99.9904% | 16.527 ms |
+| 3 | 18.997216 s | 560 | 606 | 99.9855% | 24.871 ms |
+
+All 27 CPU intervals were within 1.32 ms of the corresponding PM
+wait duration. Across the three waits, the CPUs spent 99.9901% of
+their combined time in the WFI path. The lowest individual reading
+was 99.9559% on CPU 1 during the second wait. Both reads of the
+saved history matched. A continuously busy core is unlikely to
+explain the earlier [rail power readings](#power-on-the-memory-interface-interconnect-and-little-cpu-rails).
+The next distinction to check is whether a core actually powers down
+while it waits. The rail measurements and this test used separate boots.
+
+All three cycles completed PM for 712 devices, restored 430 noirq
+entries and 13 interrupts, and issued zero UFS commands while frozen.
+All eight domain status bits were set at each of the 15 checkpoints.
+The watchdog replay passed with 36, 35 and 35 seconds remaining at
+the last frozen checks. The Phosh session and on-screen keyboard
+survived. The direct storage readback passed.
+
+Wi-Fi regained IPv4 in 16.32, 16.41 and 17.44 seconds after thaw.
+It sent and received 440.1/411.7 Mbit/s after the third wake and
+404.6/424.0 Mbit/s after a forced reconnect. One transmit drop
+appeared between transfers. Error and drop counters stayed flat
+during each transfer. USB returned on CC2 with role `0x0b`, zero
+controller errors and the same boot ID.
+
 ## Selecting a session after testing
 
 Use this procedure only on the installed Mobile NixOS root where

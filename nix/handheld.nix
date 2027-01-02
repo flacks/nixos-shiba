@@ -452,6 +452,19 @@ rec {
       diff -u before-domains.enabled domains.enabled
     '';
   });
+  # Clip WFI path intervals at the boundaries of each long wait.
+  stablePhoshWifiWfiKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
+    pname = "shiba-phosh-wifi-wfi";
+    postConfigure = old.postConfigure + ''
+      grep '^CONFIG_' .config > before-wfi.enabled
+      patch -p1 --fuzz=0 < ${../patches/shiba-phosh-wfi.patch}
+      bash scripts/config --enable SHIBA_PHOSH_WFI_TEST
+      make "''${kernelMakeFlags[@]}" olddefconfig
+      grep -Fxq CONFIG_SHIBA_PHOSH_WFI_TEST=y .config
+      grep '^CONFIG_' .config | grep -Fxv CONFIG_SHIBA_PHOSH_WFI_TEST=y > wfi.enabled
+      diff -u before-wfi.enabled wfi.enabled
+    '';
+  });
   # Five passive observations per cycle, with no PMIC meter enabled.
   stablePhoshWifiRatesKernel = stablePhoshWifiDomainsKernel.overrideAttrs (old: {
     pname = "shiba-phosh-wifi-rates";

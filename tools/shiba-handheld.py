@@ -205,7 +205,7 @@ def verify_stock(audit):
 
 
 def phosh_variant_config(config, *, callbacks, wifi_cycles, endurance, unplugged, meter=False, meter_long=False,
-                         tick=False, domains=False, gpu_meter=False, main_meter=False, rates=False):
+                         tick=False, domains=False, gpu_meter=False, main_meter=False, rates=False, wfi=False):
     # Normalize only the checked differences from noirq and Wi-Fi resume.
     # The embedded kernel must still match the full, original config.
     if (endurance and (unplugged or callbacks)) or ((endurance or unplugged) and not wifi_cycles):
@@ -222,6 +222,8 @@ def phosh_variant_config(config, *, callbacks, wifi_cycles, endurance, unplugged
         raise ValueError("Unexpected v4 settings for the Phosh main meter observation")
     if rates and (not domains or gpu_meter or main_meter):
         raise ValueError("Unexpected v4 settings for the Phosh rate observation")
+    if wfi and (not domains or gpu_meter or main_meter or rates):
+        raise ValueError("Unexpected v4 settings for the Phosh WFI observation")
     lines = config.splitlines(keepends=True)
     settings = [(b"CONFIG_SHIBA_PHOSH_CALLBACKS_TEST=", callbacks),
                 (b"CONFIG_SHIBA_PHOSH_WIFI_CYCLES_TEST=", wifi_cycles),
@@ -233,7 +235,8 @@ def phosh_variant_config(config, *, callbacks, wifi_cycles, endurance, unplugged
                 (b"CONFIG_SHIBA_PHOSH_DOMAIN_TEST=", domains),
                 (b"CONFIG_SHIBA_PHOSH_GPU_METER_TEST=", gpu_meter),
                 (b"CONFIG_SHIBA_PHOSH_MAIN_METER_TEST=", main_meter),
-                (b"CONFIG_SHIBA_PHOSH_RATE_TEST=", rates)]
+                (b"CONFIG_SHIBA_PHOSH_RATE_TEST=", rates),
+                (b"CONFIG_SHIBA_PHOSH_WFI_TEST=", wfi)]
     if meter:
         settings.extend((option, True) for option in (
             b"CONFIG_BATTERY_MAX17042=", b"CONFIG_SHIBA_MAX77759_GAUGE=", b"CONFIG_SHIBA_MAX77759_AUTO="))
@@ -266,7 +269,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                    phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False, phosh_wifi_resume=False,
                    phosh_wifi_cycles=False, phosh_wifi_endurance=False, phosh_wifi_unplugged=False, phosh_wifi_meter=False,
                    phosh_wifi_meter_long=False, phosh_wifi_tick=False, phosh_wifi_domains=False,
-                   phosh_wifi_gpu_meter=False, phosh_wifi_main_meter=False, phosh_wifi_rates=False,
+                   phosh_wifi_gpu_meter=False, phosh_wifi_main_meter=False, phosh_wifi_rates=False, phosh_wifi_wfi=False,
                    reconnect=False, ufs_ready=False, ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
     reader = storage_first or storage_counter or storage_third or storage_last or storage_pair or storage_walk or storage_open or storage_missing or storage_fallback or storage_ready or storage_generate or storage_follow
     profile = Path(__file__).resolve().parents[1] / "pkgs/kernel-handheld/verify-embedded.py"
@@ -278,7 +281,7 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
                                           meter=phosh_wifi_meter, meter_long=phosh_wifi_meter_long,
                                           tick=phosh_wifi_tick, domains=phosh_wifi_domains,
                                           gpu_meter=phosh_wifi_gpu_meter, main_meter=phosh_wifi_main_meter,
-                                          rates=phosh_wifi_rates)
+                                          rates=phosh_wifi_rates, wfi=phosh_wifi_wfi)
     checked_side_keys = side_keys
     if phosh_wifi_cycles and not phosh_wifi_resume:
         raise ValueError("Unexpected v4 settings for the Phosh Wi-Fi cycles test")
@@ -403,6 +406,8 @@ def check_embedded(kernel, ramdisk, *, maintenance=False, keymint=False, keymint
         raise ValueError("Unexpected Phosh main meter observation")
     if raw.count(b"shiba_rate_samples\0") != int(phosh_wifi_rates):
         raise ValueError("Unexpected Phosh rate observation")
+    if raw.count(b"shiba_wfi_samples\0") != int(phosh_wifi_wfi):
+        raise ValueError("Unexpected Phosh WFI observation")
     if (("gpio_keys_probe" in symbols) != side_keys or
             ("gpio_keys_device_driver" in symbols) != side_keys or
             (b"gpio-keys\0" in raw) != side_keys):
@@ -785,7 +790,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
              phosh_idle_cycles=False, phosh_thaw_pcie=False, phosh_thaw_wifi=False, phosh_wifi_resume=False,
              phosh_wifi_cycles=False, phosh_wifi_endurance=False, phosh_wifi_unplugged=False, phosh_wifi_meter=False,
              phosh_wifi_meter_long=False, phosh_wifi_nohz=None, phosh_wifi_domains=False,
-             phosh_wifi_gpu_meter=False, phosh_wifi_main_meter=False, phosh_wifi_rates=False,
+             phosh_wifi_gpu_meter=False, phosh_wifi_main_meter=False, phosh_wifi_rates=False, phosh_wifi_wfi=False,
              keymint_test=False, reconnect=False, auto_reconnect=False, ufs_ready=False,
              ufs_geometry=False, storage_probe=False, storage_first=False, storage_counter=False, storage_third=False, storage_last=False, storage_pair=False, storage_walk=False, storage_open=False, storage_missing=False, storage_fallback=False, storage_ready=False, storage_generate=False, storage_follow=False, development_root=False, side_keys=False, gauge=False, wlan_phy_test=False, wlan_retain_test=False, wlan_release_test=False,
              wlan_pci_test=False, wlan_host=False, wlan_transport=False, wlan_msi_preflight=False, wlan_client=False, wlan_attach=False, wlan_awake=False, wlan_freezer=False, wlan_slab=False):
@@ -859,7 +864,7 @@ def build_v4(kernel, ramdisk, audit, layout, key, output, *, defer_wifi=False, b
                          phosh_wifi_meter=phosh_wifi_meter, phosh_wifi_meter_long=phosh_wifi_meter_long,
                          phosh_wifi_tick=phosh_wifi_nohz is not None, phosh_wifi_domains=phosh_wifi_domains,
                          phosh_wifi_gpu_meter=phosh_wifi_gpu_meter, phosh_wifi_main_meter=phosh_wifi_main_meter,
-                         phosh_wifi_rates=phosh_wifi_rates,
+                         phosh_wifi_rates=phosh_wifi_rates, phosh_wifi_wfi=phosh_wifi_wfi,
                          keymint_test=keymint_test, reconnect=reconnect or auto_reconnect,
                          ufs_ready=ufs_ready, ufs_geometry=ufs_geometry,
                          storage_probe=storage_probe, storage_first=storage_first, storage_counter=storage_counter, storage_third=storage_third, storage_last=storage_last, storage_pair=storage_pair, storage_walk=storage_walk, storage_open=storage_open, storage_missing=storage_missing, storage_fallback=storage_fallback, storage_ready=storage_ready, storage_generate=storage_generate, storage_follow=storage_follow, development_root=development_root, side_keys=side_keys, gauge=gauge, wlan_phy_test=wlan_phy_test, wlan_retain_test=wlan_retain_test, wlan_release_test=wlan_release_test, wlan_host=wlan_host,
@@ -1012,6 +1017,8 @@ if __name__ == "__main__":
                          help="Measure main PMIC power alongside the PMU domain samples (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-rates", action="store_true",
                          help="Sample clock rates alongside the PMU domain samples (requires --defer-wifi)")
+    profile.add_argument("--phosh-wifi-wfi", action="store_true",
+                         help="Sample CPU WFI alongside the PMU domain samples (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-unplugged", action="store_true",
                          help="USB boot for three Phosh Wi-Fi wakes after cable removal (requires --defer-wifi)")
     profile.add_argument("--phosh-wifi-endurance", action="store_true",
@@ -1090,9 +1097,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.boot_wifi and not args.wlan_keys:
         parser.error("--boot-wifi requires --wlan-keys")
-    if args.phosh_wifi_rates:
+    if args.phosh_wifi_rates or args.phosh_wifi_wfi:
         if not args.defer_wifi:
-            parser.error("--phosh-wifi-rates requires --defer-wifi")
+            mode = "rates" if args.phosh_wifi_rates else "wfi"
+            parser.error(f"--phosh-wifi-{mode} requires --defer-wifi")
         args.phosh_wifi_domains = True
     if args.phosh_wifi_gpu_meter or args.phosh_wifi_main_meter:
         if not args.defer_wifi:
@@ -1211,7 +1219,8 @@ if __name__ == "__main__":
                      "--phosh-wifi-resume, --phosh-wifi-cycles, --phosh-wifi-callbacks, "
                      "--phosh-wifi-callbacks-unplugged, --phosh-wifi-meter, --phosh-wifi-meter-long, "
                      "--phosh-wifi-tickless, --phosh-wifi-periodic, --phosh-wifi-domains, --phosh-wifi-gpu-meter, "
-                     "--phosh-wifi-main-meter, --phosh-wifi-rates, --phosh-wifi-endurance or --phosh-wifi-unplugged")
+                     "--phosh-wifi-main-meter, --phosh-wifi-rates, --phosh-wifi-wfi, --phosh-wifi-endurance "
+                     "or --phosh-wifi-unplugged")
     if args.wlan_msi_preflight:
         args.wlan_transport = True
     if args.wlan_slab:
@@ -1241,7 +1250,7 @@ if __name__ == "__main__":
                    phosh_wifi_meter=args.phosh_wifi_meter, phosh_wifi_meter_long=args.phosh_wifi_meter_long,
                    phosh_wifi_nohz=args.phosh_wifi_nohz, phosh_wifi_domains=args.phosh_wifi_domains,
                    phosh_wifi_gpu_meter=args.phosh_wifi_gpu_meter, phosh_wifi_main_meter=args.phosh_wifi_main_meter,
-                   phosh_wifi_rates=args.phosh_wifi_rates,
+                   phosh_wifi_rates=args.phosh_wifi_rates, phosh_wifi_wfi=args.phosh_wifi_wfi,
                    keymint_test=args.keymint_test, reconnect=args.reconnect,
                    auto_reconnect=args.auto_reconnect, ufs_ready=args.ufs_ready,
                    ufs_geometry=args.ufs_geometry, storage_probe=args.storage_probe,
